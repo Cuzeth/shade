@@ -137,22 +137,36 @@ struct VeilGeometry {
             // The badge sits on the artwork's top-right corner. Longer labels widen it to the left.
             let d = art * 0.474 + 0.67
             let badgeCenter = CGPoint(x: center.x + art * 0.3585 + 0.68, y: center.y - art * 0.385)
-            let width = d * (0.55 + 0.45 * CGFloat(min(max(label.count - 1, 1), 4)))
-            // Slightly smaller than the badge: a faint dimmed rim is less visible than a bright undimmed ring.
+            let width = Self.badgeWidth(label, height: d)
             badge = CGRect(x: badgeCenter.x + d / 2 - width, y: badgeCenter.y - d / 2, width: width, height: d)
-                .insetBy(dx: 0.5, dy: 0.5)
+                .insetBy(dx: -Calibration.badgeOverlap, dy: -Calibration.badgeOverlap)
         } else {
             badge = nil
         }
+    }
+
+    /// A badge is a circle until its label no longer fits, then a capsule as wide as the label plus padding.
+    private static func badgeWidth(_ label: String, height d: CGFloat) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: d * Calibration.badgeFont, weight: .semibold)
+        let text = (label as NSString).size(withAttributes: [.font: font]).width
+        return max(d, text + 2 * d * Calibration.badgePadding)
     }
 }
 
 /// Measured from screenshots on macOS 27.2 with 45pt icons, Dock at the bottom: tiles are 47 x 59pt, the artwork is
 /// 36pt and centered in the tile, and the ~4pt running dot is centered 6pt from the tile's bottom edge. The right-side
 /// shift comes from DimHidden's measurements at 32pt.
+///
+/// Badge widths were measured with 52pt icons (20pt badges): "12" and "88" stay circles; "128" is 23pt, "100" 24,
+/// "99+" and "New" 26, "1288" 29, "999+" 32. The Dock's label font isn't quite the system font, so the best system-font
+/// fit is within about 0.85pt; the padding is set a little wide so the leftover error lands on glass, not on the badge.
 enum Calibration {
     static let artwork: CGFloat = 0.80     // artwork side as a share of the icon size
     static let overlap: CGFloat = 0.25     // veil overhang past each artwork edge, to cover its anti-aliased rim
+    static let badgeOverlap: CGFloat = 0.75 // veil overhang past the badge: a bright red sliver would stand out, and
+                                            // the overhang lands on the artwork or on glass, where the veil barely shows
+    static let badgeFont: CGFloat = 0.45    // label font size as a share of the badge's height
+    static let badgePadding: CGFloat = 0.18 // space on each side of a long label, as a share of the badge's height
     static let dotInset: CGFloat = 6       // dot center from the tile's screen-edge side
     static let dotVeil: CGFloat = 5        // the dot plus 0.5pt on each side
     static let rightShift: CGFloat = 2.5   // right-side Docks draw artwork and dot this much closer to the edge
@@ -282,9 +296,12 @@ final class Wallpaper {
 
 /// One click-through window per dimmed tile, just above the Dock.
 final class VeilWindow: NSWindow {
+    /// Holds the icon and badge veils. They're drawn opaque and faded together, so where the badge overlaps the
+    /// artwork it isn't dimmed twice.
+    private let veilLayer = CALayer()
     private let iconLayer = CALayer()
+    private let badgeLayer = CALayer()
     private let dotLayer = CALayer()
-    private let badgeMask = CAShapeLayer()
     private var lastGeometry: [CGRect?] = []
 
     init() {
@@ -302,8 +319,10 @@ final class VeilWindow: NSWindow {
         let view = NSView()
         view.wantsLayer = true
         iconLayer.cornerCurve = .continuous
-        badgeMask.fillRule = .evenOdd
-        view.layer?.addSublayer(iconLayer)
+        veilLayer.allowsGroupOpacity = true
+        veilLayer.addSublayer(iconLayer)
+        veilLayer.addSublayer(badgeLayer)
+        view.layer?.addSublayer(veilLayer)
         view.layer?.addSublayer(dotLayer)
         contentView = view
     }
@@ -312,7 +331,7 @@ final class VeilWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 
     func apply(_ g: VeilGeometry, primaryHeight: CGFloat, iconColor: NSColor, dotColor: NSColor) {
-        let union = g.icon.union(g.dot)
+        let union = [g.icon, g.dot, g.badge].compactMap { $0 }.reduce(CGRect.null) { $0.union($1) }
         let frame = CGRect(x: union.minX, y: primaryHeight - union.maxY, width: union.width, height: union.height)
         func local(_ r: CGRect) -> CGRect {
             CGRect(x: r.minX - union.minX, y: union.maxY - r.maxY, width: r.width, height: r.height)
@@ -321,27 +340,26 @@ final class VeilWindow: NSWindow {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if self.frame != frame { setFrame(frame, display: false) }
-        iconLayer.backgroundColor = iconColor.cgColor
+        veilLayer.opacity = Float(iconColor.alphaComponent)
+        iconLayer.backgroundColor = iconColor.withAlphaComponent(1).cgColor
+        badgeLayer.backgroundColor = iconLayer.backgroundColor
         dotLayer.backgroundColor = dotColor.cgColor
         let geometry: [CGRect?] = [g.icon, g.dot, g.badge]
         if geometry != lastGeometry {
             lastGeometry = geometry
+            veilLayer.frame = CGRect(origin: .zero, size: union.size)
             let iconFrame = local(g.icon)
             iconLayer.frame = iconFrame
             iconLayer.cornerRadius = iconFrame.width * 0.225
             dotLayer.frame = local(g.dot)
             dotLayer.cornerRadius = g.dot.width / 2
             if let badge = g.badge {
-                // Punch the badge out of the veil so it stays fully visible.
-                let b = local(badge).offsetBy(dx: -iconFrame.minX, dy: -iconFrame.minY)
-                let path = CGMutablePath()
-                path.addRect(CGRect(origin: .zero, size: iconFrame.size))
-                path.addRoundedRect(in: b, cornerWidth: b.height / 2, cornerHeight: b.height / 2)
-                badgeMask.frame = CGRect(origin: .zero, size: iconFrame.size)
-                badgeMask.path = path
-                iconLayer.mask = badgeMask
+                let b = local(badge)
+                badgeLayer.frame = b
+                badgeLayer.cornerRadius = b.height / 2
+                badgeLayer.isHidden = false
             } else {
-                iconLayer.mask = nil
+                badgeLayer.isHidden = true
             }
         }
         CATransaction.commit()

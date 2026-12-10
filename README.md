@@ -9,8 +9,8 @@ settings window appears: an on/off switch, dimming strength, Open at Login, and 
 ## How it works
 
 The Dock reports each icon's position, size, and badge through the Accessibility API. Shade finds the icons of
-hidden apps and puts a click-through, Dock-colored veil over the artwork and the running dot. Badges are cut out
-of the veil so they stay readable.
+hidden apps and puts a click-through, Dock-colored veil over the artwork, its notification badge, and the running
+dot.
 
 - Resizing and magnification: it re-reads icon frames twice a second, and every display frame while the pointer is
   over the Dock, so veils follow the Dock while it resizes or magnifies.
