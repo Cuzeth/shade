@@ -22,13 +22,15 @@ dot.
   hides (checked with the screen locked), but a real auto-hiding Dock hasn't been tested yet.
 - Color: the veil takes the color of the Dock's glass, worked out from the wallpaper image (no screen-recording
   permission), so a dimmed icon looks translucent and the veil's edges disappear into the glass. Wallpapers with
-  light and dark versions are handled. Windows dragged behind the Dock aren't accounted for.
+  light and dark versions are handled. Windows dragged behind the Dock aren't accounted for. Some wallpapers can't be
+  read, such as pictures set from Photos, which macOS keeps private to Photos. For those, the settings window lets you
+  say whether your Dock looks light or dark.
 - Idle cost: when no app is hidden it does nothing until an app hides. No network access, no logs.
 
 Based on [DimHidden](https://github.com/Jalohann/DimHidden) (MIT). Parts of its code are adapted here; its license is
 in [NOTICE](NOTICE).
 
-Geometry was measured on macOS 27.2 with 45pt icons and the Dock at the bottom. If a future macOS moves things,
+Geometry was measured on macOS 27.2 and 27.3 with 32 to 70pt icons and the Dock at the bottom. If a future macOS moves things,
 the numbers are in the `Calibration` enum in `Sources/main.swift`.
 
 ## Build

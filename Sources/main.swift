@@ -15,6 +15,7 @@ private enum Pref {
     static let enabled = "enabled"
     static let strength = "strength"
     static let launchedBefore = "launchedBefore"
+    static let darkDock = "darkDock"  // how the Dock looks, as chosen for wallpapers Shade can't read
 }
 
 private let defaultStrength = 0.55
@@ -337,6 +338,9 @@ final class Wallpaper {
     private let worker = Worker()
     private var snapshots: [Snapshot] = []
     private(set) var dark = true
+    /// True when some screen's picture can't be read: macOS keeps pictures set from Photos private to Photos, and some
+    /// moving wallpapers have no picture.
+    private(set) var unreadable = false
     private var generation: UInt64 = 0
 
     func reload(dark: Bool, onChange: @escaping @MainActor () -> Void) {
@@ -364,19 +368,24 @@ final class Wallpaper {
         let worker = self.worker
         if requests.isEmpty {
             Self.decodeQueue.async { worker.clear() }
-            if !snapshots.isEmpty {
+            if !snapshots.isEmpty || unreadable == screens.isEmpty {
                 snapshots = []
+                unreadable = !screens.isEmpty
                 onChange()
             }
             return
         }
 
+        let screenCount = screens.count
         Self.decodeQueue.async { [weak self] in
             let loaded = worker.load(requests: requests, scale: Self.scale)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     // Compare with what's in use, not the worker's cache: a superseded load fills that cache too.
-                    guard let self, self.generation == gen, loaded.map(\.key) != self.snapshots.map(\.key) else { return }
+                    guard let self, self.generation == gen else { return }
+                    let unreadable = loaded.count < screenCount
+                    guard unreadable != self.unreadable || loaded.map(\.key) != self.snapshots.map(\.key) else { return }
+                    self.unreadable = unreadable
                     self.snapshots = loaded
                     onChange()
                 }
@@ -891,8 +900,21 @@ final class Dimmer: NSObject {
         wallpaperNeedsReload = false
         wallpaper.reload(dark: !lightMode) { [weak self] in
             self?.recolor()
+            self?.onUpdate?()
         }
     }
+
+    /// Looks at the wallpaper again even if no app is hidden, so the settings window knows whether it can be read.
+    func checkWallpaper() {
+        updateLightMode()
+        loadWallpaper()
+        onUpdate?()
+    }
+
+    var wallpaperUnreadable: Bool { wallpaper.unreadable }
+
+    /// How the Dock looks when the wallpaper can't be read: your choice, or else a guess from Light or Dark Mode.
+    var darkDock: Bool { defaults.object(forKey: Pref.darkDock) as? Bool ?? !lightMode }
 
     private func clearDimming(scheduleAfter interval: TimeInterval?) {
         tiles = []
@@ -904,8 +926,8 @@ final class Dimmer: NSObject {
     }
 
     private func fallbackBaseRGB() -> RGB {
-        // If the wallpaper can't be read (some moving wallpapers), fall back to a typical glass gray.
-        lightMode ? RGB(r: 0.5, g: 0.5, b: 0.5) : RGB(r: 0.13, g: 0.13, b: 0.13)
+        // If the wallpaper can't be read, fall back to a typical glass gray.
+        darkDock ? RGB(r: 0.13, g: 0.13, b: 0.13) : RGB(r: 0.5, g: 0.5, b: 0.5)
     }
 
     private func drawTile(_ tile: DockTile, alpha: CGFloat, dotAlpha: CGFloat, base: RGB) {
@@ -940,7 +962,7 @@ final class Dimmer: NSObject {
         }
     }
 
-    private func recolor() {
+    func recolor() {
         guard !tiles.isEmpty else { return }
         let alpha = CGFloat(strength)
         let dotAlpha = min(alpha + 0.15, 1)
@@ -1137,6 +1159,8 @@ final class Model: ObservableObject {
     @Published var trusted = AXIsProcessTrusted()
     @Published var hiddenCount = 0
     @Published var dimmedCount = 0
+    @Published var wallpaperUnreadable = false
+    @Published var darkDock = false
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
     @Published var enabled: Bool {
         didSet { defaults.set(enabled, forKey: Pref.enabled); dimmer?.refresh() }
@@ -1155,6 +1179,15 @@ final class Model: ObservableObject {
         if trusted != dimmer.trusted { trusted = dimmer.trusted }
         if hiddenCount != dimmer.hiddenCount { hiddenCount = dimmer.hiddenCount }
         if dimmedCount != dimmer.dimmedCount { dimmedCount = dimmer.dimmedCount }
+        if wallpaperUnreadable != dimmer.wallpaperUnreadable { wallpaperUnreadable = dimmer.wallpaperUnreadable }
+        if darkDock != dimmer.darkDock { darkDock = dimmer.darkDock }
+    }
+
+    /// Saved only when you choose, so until then the guess keeps following Light and Dark Mode.
+    func setDarkDock(_ dark: Bool) {
+        defaults.set(dark, forKey: Pref.darkDock)
+        darkDock = dark
+        dimmer?.recolor()
     }
 
     func refreshLoginState() {
@@ -1226,6 +1259,20 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!model.enabled)
+                if model.wallpaperUnreadable {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Dock color", selection: Binding(get: { model.darkDock }, set: { model.setDarkDock($0) })) {
+                            Text("Light").tag(false)
+                            Text("Dark").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        Text("Shade can't read this wallpaper, so it can't match your Dock exactly. Choose the closer color.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .disabled(!model.enabled)
+                }
                 Toggle("Open at login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
             }
 
@@ -1302,6 +1349,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// The wallpaper may have changed while the settings window was in the background.
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if window?.isVisible == true { dimmer.checkWallpaper() }
+    }
+
     /// Opening the app while it runs (double-click, Spotlight, `open`) lands here.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showSettings()
@@ -1325,6 +1377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         model.refreshLoginState()
         dimmer.refresh()
+        dimmer.checkWallpaper()
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
