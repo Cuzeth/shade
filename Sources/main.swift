@@ -57,6 +57,9 @@ enum DockAX {
     private static let subroleURLAttrs = [kAXSubroleAttribute as CFString, kAXURLAttribute as CFString] as CFArray
     private static var normalizedPathCache: [URL: String] = [:]
 
+    /// The Dock didn't answer within the messaging timeout.
+    struct Busy: Error {}
+
     /// Never let a busy Dock stall the main thread for the default six seconds.
     /// Setting the timeout on the system-wide element applies to every AXUIElement in this process.
     static func configureTimeout() {
@@ -69,37 +72,38 @@ enum DockAX {
 
     static func list(for pid: pid_t) -> AXUIElement? {
         let app = AXUIElementCreateApplication(pid)
-        let children: [AXUIElement]? = value(app, childrenAttr)
-        return children?.first { (value($0, roleAttr) as String?) == kAXListRole }
+        let children: [AXUIElement]? = try? value(app, childrenAttr)
+        return children?.first { (try? value($0, roleAttr) as String?) == kAXListRole }
     }
 
     /// Reads only the attributes needed to identify each Dock tile, then fetches position, size, and badge in a
-    /// single batched IPC call only for tiles matching `predicate`. Returns nil if `list` is no longer valid.
-    static func matchingAppTiles(in list: AXUIElement, matching predicate: (String) -> Bool) -> [DockTile]? {
-        guard let items: [AXUIElement] = value(list, childrenAttr) else { return nil }
+    /// single batched IPC call only for tiles matching `predicate`. Returns nil if `list` is no longer valid, and
+    /// throws `Busy` at the first timeout instead of waiting one out for every tile.
+    static func matchingAppTiles(in list: AXUIElement, matching predicate: (String) -> Bool) throws -> [DockTile]? {
+        guard let items: [AXUIElement] = try value(list, childrenAttr) else { return nil }
         var tiles: [DockTile] = []
         for item in items {
-            guard let idValues = multipleValues(item, subroleURLAttrs), CFArrayGetCount(idValues) == 2,
+            guard let idValues = try multipleValues(item, subroleURLAttrs), CFArrayGetCount(idValues) == 2,
                   (elementAt(idValues, 0) as? String) == "AXApplicationDockItem",
                   let url = elementAt(idValues, 1) as? URL
             else { continue }
             let path = normalize(url)
-            guard predicate(path), let state = frameAndBadge(of: item) else { continue }
+            guard predicate(path), let state = try frameAndBadge(of: item) else { continue }
             tiles.append(DockTile(element: item, path: path, frame: state.frame, badge: state.badge))
         }
         return tiles
     }
 
     static func frame(of element: AXUIElement) -> CGRect? {
-        guard let values = multipleValues(element, posSizeAttrs), CFArrayGetCount(values) == 2,
+        guard let values = try? multipleValues(element, posSizeAttrs), CFArrayGetCount(values) == 2,
               let origin = cgPoint(from: elementAt(values, 0)),
               let size = cgSize(from: elementAt(values, 1))
         else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
-    static func frameAndBadge(of element: AXUIElement) -> (frame: CGRect, badge: String?)? {
-        guard let values = multipleValues(element, posSizeBadgeAttrs), CFArrayGetCount(values) == 3,
+    static func frameAndBadge(of element: AXUIElement) throws -> (frame: CGRect, badge: String?)? {
+        guard let values = try multipleValues(element, posSizeBadgeAttrs), CFArrayGetCount(values) == 3,
               let origin = cgPoint(from: elementAt(values, 0)),
               let size = cgSize(from: elementAt(values, 1))
         else { return nil }
@@ -115,16 +119,18 @@ enum DockAX {
         return path
     }
 
-    private static func value<T>(_ element: AXUIElement, _ name: CFString) -> T? {
+    private static func value<T>(_ element: AXUIElement, _ name: CFString) throws -> T? {
         var result: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name, &result) == .success else { return nil }
-        return result as? T
+        let error = AXUIElementCopyAttributeValue(element, name, &result)
+        if error == .cannotComplete { throw Busy() }
+        return error == .success ? result as? T : nil
     }
 
-    private static func multipleValues(_ element: AXUIElement, _ attributes: CFArray) -> CFArray? {
+    private static func multipleValues(_ element: AXUIElement, _ attributes: CFArray) throws -> CFArray? {
         var result: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success else { return nil }
-        return result
+        let error = AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result)
+        if error == .cannotComplete { throw Busy() }
+        return error == .success ? result : nil
     }
 
     private static func elementAt(_ array: CFArray, _ index: CFIndex) -> CFTypeRef {
@@ -292,10 +298,9 @@ final class Wallpaper {
     private final class Worker: @unchecked Sendable {
         private var cache: [Snapshot] = []
 
-        func load(requests: [ScreenRequest], scale: CGFloat) -> (snapshots: [Snapshot], changed: Bool) {
+        func load(requests: [ScreenRequest], scale: CGFloat) -> [Snapshot] {
             var updated: [Snapshot] = []
             updated.reserveCapacity(requests.count)
-            var changed = false
 
             for req in requests {
                 let modified = (try? req.url.resourceValues(forKeys: [.contentModificationDateKey]))?
@@ -310,12 +315,10 @@ final class Wallpaper {
                     updated.append(old)
                 } else if let rendered = Wallpaper.render(request: req, key: key, scale: scale) {
                     updated.append(rendered)
-                    changed = true
                 }
             }
-            if updated.count != cache.count { changed = true }
-            if changed { cache = updated }
-            return (updated, changed)
+            cache = updated
+            return updated
         }
 
         func clear() { cache.removeAll() }
@@ -325,7 +328,7 @@ final class Wallpaper {
     private static let decodeQueue = DispatchQueue(label: "local.Shade.wallpaper", qos: .userInitiated)
     private let worker = Worker()
     private var snapshots: [Snapshot] = []
-    private var dark = true
+    private(set) var dark = true
     private var generation: UInt64 = 0
 
     func reload(dark: Bool, onChange: @escaping @MainActor () -> Void) {
@@ -361,13 +364,12 @@ final class Wallpaper {
         }
 
         Self.decodeQueue.async { [weak self] in
-            let result = worker.load(requests: requests, scale: Self.scale)
-            guard result.changed else { return }
-
+            let loaded = worker.load(requests: requests, scale: Self.scale)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.generation == gen else { return }
-                    self.snapshots = result.snapshots
+                    // Compare with what's in use, not the worker's cache: a superseded load fills that cache too.
+                    guard let self, self.generation == gen, loaded.map(\.key) != self.snapshots.map(\.key) else { return }
+                    self.snapshots = loaded
                     onChange()
                 }
             }
@@ -491,7 +493,6 @@ final class VeilWindow: NSWindow {
     private let iconLayer = CALayer()
     private let badgeLayer = CALayer()
     private let dotLayer = CALayer()
-    private var lastFrame: CGRect = .null
     private var lastIconLocal: CGRect = .null
     private var lastDotLocal: CGRect = .null
     private var lastBadgeLocal: CGRect?
@@ -531,6 +532,8 @@ final class VeilWindow: NSWindow {
     func apply(_ g: VeilGeometry, primaryHeight: CGFloat, iconRGB: RGB, iconAlpha: CGFloat, dotRGB: RGB, dotAlpha: CGFloat) {
         var union = g.icon.union(g.dot)
         if let badge = g.badge { union = union.union(badge) }
+        // AppKit rounds window frames out to whole points. Round first, so the veils keep their exact place inside.
+        union = union.integral
         let frame = CGRect(x: union.minX, y: primaryHeight - union.maxY, width: union.width, height: union.height)
         let iconLocal = CGRect(x: g.icon.minX - union.minX, y: union.maxY - g.icon.maxY, width: g.icon.width, height: g.icon.height)
         let dotLocal = CGRect(x: g.dot.minX - union.minX, y: union.maxY - g.dot.maxY, width: g.dot.width, height: g.dot.height)
@@ -539,7 +542,7 @@ final class VeilWindow: NSWindow {
         }
         let hasBadge = badgeLocal != nil
 
-        let frameChanged = frame != lastFrame
+        let frameChanged = frame != self.frame  // AppKit can move the window when displays change
         let geomChanged = iconLocal != lastIconLocal || dotLocal != lastDotLocal || badgeLocal != lastBadgeLocal
         let iconColorChanged = iconRGB != lastIconRGB || iconAlpha != lastIconAlpha || hasBadge != lastHasBadge
         let dotColorChanged = dotRGB != lastDotRGB || dotAlpha != lastDotAlpha
@@ -549,7 +552,6 @@ final class VeilWindow: NSWindow {
         CATransaction.setDisableActions(true)
         if frameChanged {
             setFrame(frame, display: false)
-            lastFrame = frame
         }
         if iconColorChanged {
             if hasBadge {
@@ -684,6 +686,9 @@ final class Dimmer: NSObject {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(environmentChanged),
                                                             name: .init("AppleInterfaceThemeChangedNotification"), object: nil)
+        // Load the wallpaper even if nothing is hidden yet, so the first veil has its color ready.
+        updateLightMode()
+        loadWallpaper()
         refresh(reloadWallpaper: true)
     }
 
@@ -696,7 +701,7 @@ final class Dimmer: NSObject {
         cancelPendingRefreshes()
         for delay in delays {
             let item = DispatchWorkItem { [weak self] in
-                MainActor.assumeIsolated { self?.refresh(reloadWallpaper: false) }
+                MainActor.assumeIsolated { self?.refresh(reloadWallpaper: true) }
             }
             pendingRefreshes.append(item)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -704,7 +709,6 @@ final class Dimmer: NSObject {
     }
 
     @objc private func hiddenStateChanged() {
-        cancelPendingRefreshes()
         refresh(reloadWallpaper: false)
     }
 
@@ -715,7 +719,6 @@ final class Dimmer: NSObject {
             currentPIDs.insert(app.processIdentifier)
         }
         guard !trusted || currentPIDs != lastHiddenPIDs else { return }
-        cancelPendingRefreshes()
         refresh(reloadWallpaper: false)
     }
 
@@ -815,14 +818,12 @@ final class Dimmer: NSObject {
         edge = .current
         autohide = DockPrefs.bool("autohide")
         magnification = DockPrefs.bool("magnification")
-        lightMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
+        updateLightMode()
         updateScreenMetrics()
 
-        if reloadWallpaper || wallpaperNeedsReload {
-            wallpaperNeedsReload = false
-            wallpaper.reload(dark: !lightMode) { [weak self] in
-                self?.recolor()
-            }
+        // Wallpaper changes post no notification, so also reload when dimming starts again after a break.
+        if reloadWallpaper || wallpaperNeedsReload || tiles.isEmpty || wallpaper.dark == lightMode {
+            loadWallpaper()
         }
 
         let hiddenPaths = Set(hidden.compactMap { $0.bundleURL.map(DockAX.normalize) })
@@ -831,7 +832,19 @@ final class Dimmer: NSObject {
             hiddenPaths.contains(path) || bundleID(for: path).map(hiddenIDs.contains) == true
         }
 
-        var matched = DockAX.matchingAppTiles(in: list, matching: matches)
+        var matched: [DockTile]?
+        do {
+            matched = try DockAX.matchingAppTiles(in: list, matching: matches)
+        } catch {
+            // The Dock is busy: keep the veils of apps that are still hidden, and re-read the Dock on the next tick.
+            tiles.removeAll { !matches($0.path) }
+            dimmedCount = tiles.count
+            drawAll()
+            stopDisplayLink()
+            lastFullRefresh = -.infinity
+            scheduleIdle(after: 0.5)
+            return
+        }
         if matched == nil {
             // The cached Dock list went stale (for example, Dock restarted); re-acquire once.
             dockApp = DockAX.dockApplication()
@@ -839,7 +852,7 @@ final class Dimmer: NSObject {
                 observeDock(freshDock)
                 list = freshList
                 dockList = freshList
-                matched = DockAX.matchingAppTiles(in: freshList, matching: matches)
+                matched = try? DockAX.matchingAppTiles(in: freshList, matching: matches)
             } else {
                 dockList = nil
             }
@@ -859,6 +872,17 @@ final class Dimmer: NSObject {
             startDisplayLink()
         }
         scheduleIdle(after: 0.5)
+    }
+
+    private func updateLightMode() {
+        lightMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
+    }
+
+    private func loadWallpaper() {
+        wallpaperNeedsReload = false
+        wallpaper.reload(dark: !lightMode) { [weak self] in
+            self?.recolor()
+        }
     }
 
     private func clearDimming(scheduleAfter interval: TimeInterval?) {
@@ -959,7 +983,8 @@ final class Dimmer: NSObject {
     }
 
     private func canMoveOnHover() -> Bool {
-        magnification || autohide || screenCount > 1
+        // Holding Control-Shift magnifies the Dock temporarily, even with magnification off.
+        magnification || autohide || screenCount > 1 || NSEvent.modifierFlags.isSuperset(of: [.control, .shift])
     }
 
     /// Watches the pointer only while some app is hidden and visible in the Dock.
@@ -1057,7 +1082,7 @@ final class Dimmer: NSObject {
         let base = fallbackBaseRGB()
         var anyFrameChanged = false
         for i in tiles.indices {
-            guard let state = DockAX.frameAndBadge(of: tiles[i].element) else { refresh(); return }
+            guard let state = try? DockAX.frameAndBadge(of: tiles[i].element) else { refresh(); return }
             let frameChanged = state.frame != tiles[i].frame
             if frameChanged || state.badge != tiles[i].badge {
                 tiles[i].frame = state.frame
