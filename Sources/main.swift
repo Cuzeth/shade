@@ -46,62 +46,107 @@ struct DockTile {
     var badge: String?
 }
 
+@MainActor
 enum DockAX {
-    static func list() -> AXUIElement? {
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
-            return nil
-        }
-        let app = AXUIElementCreateApplication(dock.processIdentifier)
-        // Never let a busy Dock stall the main thread for the default six seconds.
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        let children: [AXUIElement]? = value(app, kAXChildrenAttribute)
-        return children?.first { (value($0, kAXRoleAttribute) as String?) == kAXListRole }
+    private static let childrenAttr = kAXChildrenAttribute as CFString
+    private static let roleAttr = kAXRoleAttribute as CFString
+    private static let posSizeAttrs = [kAXPositionAttribute as CFString, kAXSizeAttribute as CFString] as CFArray
+    private static let posSizeBadgeAttrs = [
+        kAXPositionAttribute as CFString, kAXSizeAttribute as CFString, "AXStatusLabel" as CFString
+    ] as CFArray
+    private static let subroleURLAttrs = [kAXSubroleAttribute as CFString, kAXURLAttribute as CFString] as CFArray
+    private static var normalizedPathCache: [URL: String] = [:]
+
+    /// Never let a busy Dock stall the main thread for the default six seconds.
+    /// Setting the timeout on the system-wide element applies to every AXUIElement in this process.
+    static func configureTimeout() {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
     }
 
-    static func appTiles(in list: AXUIElement) -> [DockTile] {
-        guard let items: [AXUIElement] = value(list, kAXChildrenAttribute) else { return [] }
-        return items.compactMap { item in
-            guard (value(item, kAXSubroleAttribute) as String?) == "AXApplicationDockItem",
-                  let url: URL = value(item, kAXURLAttribute),
-                  let frame = frame(of: item)
-            else { return nil }
-            return DockTile(element: item, path: normalize(url), frame: frame, badge: badge(of: item))
+    static func dockApplication() -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.dock" && !$0.isTerminated }
+    }
+
+    static func list(for pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        let children: [AXUIElement]? = value(app, childrenAttr)
+        return children?.first { (value($0, roleAttr) as String?) == kAXListRole }
+    }
+
+    /// Reads only the attributes needed to identify each Dock tile, then fetches position, size, and badge in a
+    /// single batched IPC call only for tiles matching `predicate`. Returns nil if `list` is no longer valid.
+    static func matchingAppTiles(in list: AXUIElement, matching predicate: (String) -> Bool) -> [DockTile]? {
+        guard let items: [AXUIElement] = value(list, childrenAttr) else { return nil }
+        var tiles: [DockTile] = []
+        for item in items {
+            guard let idValues = multipleValues(item, subroleURLAttrs), CFArrayGetCount(idValues) == 2,
+                  (elementAt(idValues, 0) as? String) == "AXApplicationDockItem",
+                  let url = elementAt(idValues, 1) as? URL
+            else { continue }
+            let path = normalize(url)
+            guard predicate(path), let state = frameAndBadge(of: item) else { continue }
+            tiles.append(DockTile(element: item, path: path, frame: state.frame, badge: state.badge))
         }
+        return tiles
     }
 
     static func frame(of element: AXUIElement) -> CGRect? {
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard let p = axValue(element, kAXPositionAttribute), AXValueGetValue(p, .cgPoint, &origin),
-              let s = axValue(element, kAXSizeAttribute), AXValueGetValue(s, .cgSize, &size)
+        guard let values = multipleValues(element, posSizeAttrs), CFArrayGetCount(values) == 2,
+              let origin = cgPoint(from: elementAt(values, 0)),
+              let size = cgSize(from: elementAt(values, 1))
         else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
-    /// The notification badge text, such as "3". Nil when the tile has no badge.
-    static func badge(of element: AXUIElement) -> String? {
-        let label: String? = value(element, "AXStatusLabel")
-        return label?.isEmpty == false ? label : nil
+    static func frameAndBadge(of element: AXUIElement) -> (frame: CGRect, badge: String?)? {
+        guard let values = multipleValues(element, posSizeBadgeAttrs), CFArrayGetCount(values) == 3,
+              let origin = cgPoint(from: elementAt(values, 0)),
+              let size = cgSize(from: elementAt(values, 1))
+        else { return nil }
+        return (CGRect(origin: origin, size: size), badgeString(from: elementAt(values, 2)))
     }
 
     static func normalize(_ url: URL) -> String {
+        if let cached = normalizedPathCache[url] { return cached }
         var path = url.resolvingSymlinksInPath().path
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        if normalizedPathCache.count >= 512 { normalizedPathCache.removeAll(keepingCapacity: true) }
+        normalizedPathCache[url] = path
         return path
     }
 
-    private static func value<T>(_ element: AXUIElement, _ name: String) -> T? {
+    private static func value<T>(_ element: AXUIElement, _ name: CFString) -> T? {
         var result: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
+        guard AXUIElementCopyAttributeValue(element, name, &result) == .success else { return nil }
         return result as? T
     }
 
-    private static func axValue(_ element: AXUIElement, _ name: String) -> AXValue? {
-        var result: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success,
-              let result, CFGetTypeID(result) == AXValueGetTypeID()
-        else { return nil }
-        return (result as! AXValue)
+    private static func multipleValues(_ element: AXUIElement, _ attributes: CFArray) -> CFArray? {
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &result) == .success else { return nil }
+        return result
+    }
+
+    private static func elementAt(_ array: CFArray, _ index: CFIndex) -> CFTypeRef {
+        Unmanaged<CFTypeRef>.fromOpaque(CFArrayGetValueAtIndex(array, index)).takeUnretainedValue()
+    }
+
+    private static func cgPoint(from ref: CFTypeRef) -> CGPoint? {
+        guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        return AXValueGetValue(ref as! AXValue, .cgPoint, &origin) ? origin : nil
+    }
+
+    private static func cgSize(from ref: CFTypeRef) -> CGSize? {
+        guard CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        var size = CGSize.zero
+        return AXValueGetValue(ref as! AXValue, .cgSize, &size) ? size : nil
+    }
+
+    /// The notification badge text, such as "3". Nil when the tile has no badge (or returns an AXError sentinel).
+    private static func badgeString(from ref: CFTypeRef) -> String? {
+        guard let label = ref as? String, !label.isEmpty else { return nil }
+        return label
     }
 }
 
@@ -116,6 +161,14 @@ struct VeilGeometry {
     let dot: CGRect
     let badge: CGRect?
 
+    private struct BadgeWidthKey: Hashable {
+        let label: String
+        let heightTenths: Int
+    }
+
+    @MainActor private static var badgeWidthCache: [BadgeWidthKey: CGFloat] = [:]
+
+    @MainActor
     init(tile: CGRect, edge: DockEdge, badge label: String?) {
         let iconSize = min(tile.width, tile.height) - 2
         let art = iconSize * Calibration.artwork
@@ -146,10 +199,16 @@ struct VeilGeometry {
     }
 
     /// A badge is a circle until its label no longer fits, then a capsule as wide as the label plus padding.
+    @MainActor
     private static func badgeWidth(_ label: String, height d: CGFloat) -> CGFloat {
+        let key = BadgeWidthKey(label: label, heightTenths: Int((d * 10).rounded()))
+        if let cached = badgeWidthCache[key] { return cached }
         let font = NSFont.systemFont(ofSize: d * Calibration.badgeFont, weight: .semibold)
         let text = (label as NSString).size(withAttributes: [.font: font]).width
-        return max(d, text + 2 * d * Calibration.badgePadding)
+        let width = max(d, text + 2 * d * Calibration.badgePadding)
+        if badgeWidthCache.count >= 256 { badgeWidthCache.removeAll(keepingCapacity: true) }
+        badgeWidthCache[key] = width
+        return width
     }
 }
 
@@ -183,64 +242,168 @@ enum Calibration {
 ///
 /// Reading the wallpaper file needs no permission, unlike reading the screen. Windows dragged behind the Dock aren't
 /// accounted for.
+struct RGB: Equatable, Sendable {
+    let r: CGFloat
+    let g: CGFloat
+    let b: CGFloat
+}
+
 @MainActor
 final class Wallpaper {
-    private struct Snapshot {
-        let key: String
+    private struct ScreenRequest: Sendable {
+        let url: URL
+        let frame: CGRect
+        let dark: Bool
+        let scalingRaw: UInt?
+        let allowClipping: Bool
+        let fillR: CGFloat
+        let fillG: CGFloat
+        let fillB: CGFloat
+        let fillA: CGFloat
+        let optionsCount: Int
+    }
+
+    private struct SnapshotKey: Equatable, Sendable {
+        let path: String
+        let modified: TimeInterval
+        let optionsCount: Int
+        let scalingRaw: UInt?
+        let allowClipping: Bool
+        let fillR: CGFloat
+        let fillG: CGFloat
+        let fillB: CGFloat
+        let fillA: CGFloat
+        let frame: CGRect
+        let dark: Bool
+    }
+
+    private struct Snapshot: Sendable {
+        let key: SnapshotKey
         let frame: CGRect  // top-left coordinates
         let width: Int
         let height: Int
-        let pixels: [UInt8]  // RGBA, top row first
+        let stride: Int
+        // 2D summed-area tables (width + 1) x (height + 1) for O(1) glass-color area averaging.
+        let satR: [UInt32]
+        let satG: [UInt32]
+        let satB: [UInt32]
     }
 
-    private let scale: CGFloat = 0.125
+    private final class Worker: @unchecked Sendable {
+        private var cache: [Snapshot] = []
+
+        func load(requests: [ScreenRequest], scale: CGFloat) -> (snapshots: [Snapshot], changed: Bool) {
+            var updated: [Snapshot] = []
+            updated.reserveCapacity(requests.count)
+            var changed = false
+
+            for req in requests {
+                let modified = (try? req.url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate?.timeIntervalSince1970 ?? 0
+                let key = SnapshotKey(
+                    path: req.url.path, modified: modified, optionsCount: req.optionsCount,
+                    scalingRaw: req.scalingRaw, allowClipping: req.allowClipping,
+                    fillR: req.fillR, fillG: req.fillG, fillB: req.fillB, fillA: req.fillA,
+                    frame: req.frame, dark: req.dark
+                )
+                if let old = cache.first(where: { $0.key == key }) {
+                    updated.append(old)
+                } else if let rendered = Wallpaper.render(request: req, key: key, scale: scale) {
+                    updated.append(rendered)
+                    changed = true
+                }
+            }
+            if updated.count != cache.count { changed = true }
+            if changed { cache = updated }
+            return (updated, changed)
+        }
+
+        func clear() { cache.removeAll() }
+    }
+
+    nonisolated private static let scale: CGFloat = 0.125
+    private static let decodeQueue = DispatchQueue(label: "local.Shade.wallpaper", qos: .userInitiated)
+    private let worker = Worker()
     private var snapshots: [Snapshot] = []
     private var dark = true
+    private var generation: UInt64 = 0
 
-    func reload(dark: Bool) {
+    func reload(dark: Bool, onChange: @escaping @MainActor () -> Void) {
         self.dark = dark
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        snapshots = NSScreen.screens.compactMap { screen in
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first?.frame.height ?? 0
+        let requests: [ScreenRequest] = screens.compactMap { screen in
             guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return nil }
             let options = NSWorkspace.shared.desktopImageOptions(for: screen) ?? [:]
             let frame = CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY,
                                width: screen.frame.width, height: screen.frame.height)
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let key = "\(url.path)|\(modified?.timeIntervalSince1970 ?? 0)|\(options.count)|\(frame)|\(dark)"
-            if let old = snapshots.first(where: { $0.key == key }) { return old }
-            return render(url: url, options: options, frame: frame, key: key)
+            let scalingRaw = (options[.imageScaling] as? NSNumber)?.uintValue
+            let allowClipping = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
+            let fill = (options[.fillColor] as? NSColor)?.usingColorSpace(.sRGB)
+            return ScreenRequest(
+                url: url, frame: frame, dark: dark, scalingRaw: scalingRaw, allowClipping: allowClipping,
+                fillR: fill?.redComponent ?? 0, fillG: fill?.greenComponent ?? 0,
+                fillB: fill?.blueComponent ?? 0, fillA: fill?.alphaComponent ?? 1,
+                optionsCount: options.count
+            )
         }
-    }
 
-    func glassColor(under rect: CGRect) -> NSColor? {
-        guard let s = snapshots.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) else { return nil }
-        func clamp(_ v: CGFloat, _ upper: Int) -> Int { min(max(Int(v), 0), upper) }
-        let x0 = clamp((rect.minX - s.frame.minX) * scale, s.width - 1)
-        let x1 = clamp(((rect.maxX - s.frame.minX) * scale).rounded(.up), s.width)
-        let y0 = clamp((rect.minY - s.frame.minY) * scale, s.height - 1)
-        let y1 = clamp(((rect.maxY - s.frame.minY) * scale).rounded(.up), s.height)
-        var r = 0, g = 0, b = 0, count = 0
-        for y in y0..<max(y1, y0 + 1) {
-            for x in x0..<max(x1, x0 + 1) {
-                let i = (y * s.width + x) * 4
-                r += Int(s.pixels[i]); g += Int(s.pixels[i + 1]); b += Int(s.pixels[i + 2])
-                count += 1
+        generation &+= 1
+        let gen = generation
+        let worker = self.worker
+        if requests.isEmpty {
+            Self.decodeQueue.async { worker.clear() }
+            if !snapshots.isEmpty {
+                snapshots = []
+                onChange()
+            }
+            return
+        }
+
+        Self.decodeQueue.async { [weak self] in
+            let result = worker.load(requests: requests, scale: Self.scale)
+            guard result.changed else { return }
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == gen else { return }
+                    self.snapshots = result.snapshots
+                    onChange()
+                }
             }
         }
-        let n = CGFloat(count * 255)
-        let (gain, lift): (CGFloat, CGFloat) = dark ? (0.8, 0.05) : (0.88, 0.12)
-        func glass(_ channel: Int) -> CGFloat { min(CGFloat(channel) / n * gain + lift, 1) }
-        return NSColor(srgbRed: glass(r), green: glass(g), blue: glass(b), alpha: 1)
     }
 
-    private func render(url: URL, options: [NSWorkspace.DesktopImageOptionKey: Any], frame: CGRect, key: String) -> Snapshot? {
-        let width = max(Int(frame.width * scale), 1), height = max(Int(frame.height * scale), 1)
+    func glassColor(under rect: CGRect) -> RGB? {
+        guard let s = snapshots.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) else { return nil }
+        func clamp(_ v: CGFloat, _ upper: Int) -> Int { min(max(Int(v), 0), upper) }
+        let x0 = clamp((rect.minX - s.frame.minX) * Self.scale, s.width - 1)
+        let x1 = max(clamp(((rect.maxX - s.frame.minX) * Self.scale).rounded(.up), s.width), x0 + 1)
+        let y0 = clamp((rect.minY - s.frame.minY) * Self.scale, s.height - 1)
+        let y1 = max(clamp(((rect.maxY - s.frame.minY) * Self.scale).rounded(.up), s.height), y0 + 1)
+
+        let a = y0 * s.stride + x0
+        let b = y0 * s.stride + x1
+        let c = y1 * s.stride + x0
+        let d = y1 * s.stride + x1
+        let r = Int(s.satR[d]) - Int(s.satR[b]) - Int(s.satR[c]) + Int(s.satR[a])
+        let g = Int(s.satG[d]) - Int(s.satG[b]) - Int(s.satG[c]) + Int(s.satG[a])
+        let bl = Int(s.satB[d]) - Int(s.satB[b]) - Int(s.satB[c]) + Int(s.satB[a])
+
+        let n = CGFloat((x1 - x0) * (y1 - y0) * 255)
+        let (gain, lift): (CGFloat, CGFloat) = dark ? (0.8, 0.05) : (0.88, 0.12)
+        func glass(_ channel: Int) -> CGFloat { min(CGFloat(channel) / n * gain + lift, 1) }
+        return RGB(r: glass(r), g: glass(g), b: glass(bl))
+    }
+
+    private nonisolated static func render(request req: ScreenRequest, key: SnapshotKey, scale: CGFloat) -> Snapshot? {
+        let width = max(Int(req.frame.width * scale), 1), height = max(Int(req.frame.height * scale), 1)
         // Decode a small thumbnail: full-size HEIC wallpapers take seconds and hundreds of megabytes.
         let thumbOptions: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                              kCGImageSourceCreateThumbnailWithTransform: true,
                                              kCGImageSourceThumbnailMaxPixelSize: 2 * max(width, height)]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, imageIndex(in: source),
+        guard let source = CGImageSourceCreateWithURL(req.url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, imageIndex(in: source, dark: req.dark),
                                                               thumbOptions as CFDictionary),
               let space = CGColorSpace(name: CGColorSpace.sRGB)
         else { return nil }
@@ -250,18 +413,19 @@ final class Wallpaper {
                                      bytesPerRow: width * 4, space: space,
                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
             let canvas = CGSize(width: width, height: height)
-            cg.setFillColor((options[.fillColor] as? NSColor ?? .black).cgColor)
+            if let fillColor = CGColor(colorSpace: space, components: [req.fillR, req.fillG, req.fillB, req.fillA]) {
+                cg.setFillColor(fillColor)
+            }
             cg.fill(CGRect(origin: .zero, size: canvas))
             cg.interpolationQuality = .medium
             let imageSize = CGSize(width: image.width, height: image.height)
             let fit = min(canvas.width / imageSize.width, canvas.height / imageSize.height)
             let fill = max(canvas.width / imageSize.width, canvas.height / imageSize.height)
-            let scaling = (options[.imageScaling] as? NSNumber).flatMap { NSImageScaling(rawValue: $0.uintValue) }
-            let clips = (options[.allowClipping] as? NSNumber)?.boolValue ?? true
+            let scaling = req.scalingRaw.flatMap(NSImageScaling.init(rawValue:))
             if scaling == .scaleAxesIndependently {
                 cg.draw(image, in: CGRect(origin: .zero, size: canvas))
             } else {
-                let factor = clips ? fill : fit
+                let factor = req.allowClipping ? fill : fit
                 let size = CGSize(width: imageSize.width * factor, height: imageSize.height * factor)
                 cg.draw(image, in: CGRect(x: (canvas.width - size.width) / 2, y: (canvas.height - size.height) / 2,
                                           width: size.width, height: size.height))
@@ -269,13 +433,37 @@ final class Wallpaper {
             return true
         }
         guard drawn else { return nil }
+
         // A bitmap context's first row in memory is the top of the picture, matching Accessibility coordinates.
-        return Snapshot(key: key, frame: frame, width: width, height: height, pixels: pixels)
+        let stride = width + 1
+        let tableCount = stride * (height + 1)
+        var satR = [UInt32](repeating: 0, count: tableCount)
+        var satG = [UInt32](repeating: 0, count: tableCount)
+        var satB = [UInt32](repeating: 0, count: tableCount)
+        pixels.withUnsafeBufferPointer { px in
+            for y in 0..<height {
+                var rowR: UInt32 = 0, rowG: UInt32 = 0, rowB: UInt32 = 0
+                let dstRow = (y + 1) * stride
+                let prevRow = y * stride
+                let pixRow = y * width * 4
+                for x in 0..<width {
+                    let i = pixRow + x * 4
+                    rowR &+= UInt32(px[i])
+                    rowG &+= UInt32(px[i + 1])
+                    rowB &+= UInt32(px[i + 2])
+                    satR[dstRow + x + 1] = satR[prevRow + x + 1] &+ rowR
+                    satG[dstRow + x + 1] = satG[prevRow + x + 1] &+ rowG
+                    satB[dstRow + x + 1] = satB[prevRow + x + 1] &+ rowB
+                }
+            }
+        }
+        return Snapshot(key: key, frame: req.frame, width: width, height: height, stride: stride,
+                        satR: satR, satG: satG, satB: satB)
     }
 
     /// Wallpapers can hold a light and a dark picture. Their apple_desktop metadata says which is which: `apr` maps
     /// "l" and "d" to image indices, and time-based ones (`solar`, `h24`) carry the same map under "ap".
-    private func imageIndex(in source: CGImageSource) -> Int {
+    private nonisolated static func imageIndex(in source: CGImageSource, dark: Bool) -> Int {
         let primary = CGImageSourceGetPrimaryImageIndex(source)
         guard let metadata = CGImageSourceCopyMetadataAtIndex(source, primary, nil) else { return primary }
         for name in ["apr", "solar", "h24"] {
@@ -296,13 +484,22 @@ final class Wallpaper {
 
 /// One click-through window per dimmed tile, just above the Dock.
 final class VeilWindow: NSWindow {
-    /// Holds the icon and badge veils. They're drawn opaque and faded together, so where the badge overlaps the
-    /// artwork it isn't dimmed twice.
+    /// Holds the icon and badge veils. When a badge is present, both are drawn opaque and faded together via group
+    /// opacity so the overlap isn't dimmed twice; without a badge, group opacity is off to avoid an offscreen pass.
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
     private let veilLayer = CALayer()
     private let iconLayer = CALayer()
     private let badgeLayer = CALayer()
     private let dotLayer = CALayer()
-    private var lastGeometry: [CGRect?] = []
+    private var lastFrame: CGRect = .null
+    private var lastIconLocal: CGRect = .null
+    private var lastDotLocal: CGRect = .null
+    private var lastBadgeLocal: CGRect?
+    private var lastHasBadge = false
+    private var lastIconRGB: RGB?
+    private var lastIconAlpha: CGFloat = -1
+    private var lastDotRGB: RGB?
+    private var lastDotAlpha: CGFloat = -1
 
     init() {
         super.init(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
@@ -319,7 +516,8 @@ final class VeilWindow: NSWindow {
         let view = NSView()
         view.wantsLayer = true
         iconLayer.cornerCurve = .continuous
-        veilLayer.allowsGroupOpacity = true
+        veilLayer.allowsGroupOpacity = false
+        badgeLayer.isHidden = true
         veilLayer.addSublayer(iconLayer)
         veilLayer.addSublayer(badgeLayer)
         view.layer?.addSublayer(veilLayer)
@@ -330,39 +528,96 @@ final class VeilWindow: NSWindow {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func apply(_ g: VeilGeometry, primaryHeight: CGFloat, iconColor: NSColor, dotColor: NSColor) {
-        let union = [g.icon, g.dot, g.badge].compactMap { $0 }.reduce(CGRect.null) { $0.union($1) }
+    func apply(_ g: VeilGeometry, primaryHeight: CGFloat, iconRGB: RGB, iconAlpha: CGFloat, dotRGB: RGB, dotAlpha: CGFloat) {
+        var union = g.icon.union(g.dot)
+        if let badge = g.badge { union = union.union(badge) }
         let frame = CGRect(x: union.minX, y: primaryHeight - union.maxY, width: union.width, height: union.height)
-        func local(_ r: CGRect) -> CGRect {
-            CGRect(x: r.minX - union.minX, y: union.maxY - r.maxY, width: r.width, height: r.height)
+        let iconLocal = CGRect(x: g.icon.minX - union.minX, y: union.maxY - g.icon.maxY, width: g.icon.width, height: g.icon.height)
+        let dotLocal = CGRect(x: g.dot.minX - union.minX, y: union.maxY - g.dot.maxY, width: g.dot.width, height: g.dot.height)
+        let badgeLocal = g.badge.map {
+            CGRect(x: $0.minX - union.minX, y: union.maxY - $0.maxY, width: $0.width, height: $0.height)
         }
+        let hasBadge = badgeLocal != nil
+
+        let frameChanged = frame != lastFrame
+        let geomChanged = iconLocal != lastIconLocal || dotLocal != lastDotLocal || badgeLocal != lastBadgeLocal
+        let iconColorChanged = iconRGB != lastIconRGB || iconAlpha != lastIconAlpha || hasBadge != lastHasBadge
+        let dotColorChanged = dotRGB != lastDotRGB || dotAlpha != lastDotAlpha
+        guard frameChanged || geomChanged || iconColorChanged || dotColorChanged else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if self.frame != frame { setFrame(frame, display: false) }
-        veilLayer.opacity = Float(iconColor.alphaComponent)
-        iconLayer.backgroundColor = iconColor.withAlphaComponent(1).cgColor
-        badgeLayer.backgroundColor = iconLayer.backgroundColor
-        dotLayer.backgroundColor = dotColor.cgColor
-        let geometry: [CGRect?] = [g.icon, g.dot, g.badge]
-        if geometry != lastGeometry {
-            lastGeometry = geometry
+        if frameChanged {
+            setFrame(frame, display: false)
+            lastFrame = frame
+        }
+        if iconColorChanged {
+            if hasBadge {
+                veilLayer.allowsGroupOpacity = true
+                veilLayer.opacity = Float(iconAlpha)
+                let cg = Self.cgColor(iconRGB, alpha: 1)
+                iconLayer.backgroundColor = cg
+                badgeLayer.backgroundColor = cg
+            } else {
+                veilLayer.allowsGroupOpacity = false
+                veilLayer.opacity = 1
+                iconLayer.backgroundColor = Self.cgColor(iconRGB, alpha: iconAlpha)
+            }
+            lastIconRGB = iconRGB
+            lastIconAlpha = iconAlpha
+            lastHasBadge = hasBadge
+        }
+        if dotColorChanged {
+            dotLayer.backgroundColor = Self.cgColor(dotRGB, alpha: dotAlpha)
+            lastDotRGB = dotRGB
+            lastDotAlpha = dotAlpha
+        }
+        if geomChanged {
             veilLayer.frame = CGRect(origin: .zero, size: union.size)
-            let iconFrame = local(g.icon)
-            iconLayer.frame = iconFrame
-            iconLayer.cornerRadius = iconFrame.width * 0.225
-            dotLayer.frame = local(g.dot)
+            iconLayer.frame = iconLocal
+            iconLayer.cornerRadius = iconLocal.width * 0.225
+            dotLayer.frame = dotLocal
             dotLayer.cornerRadius = g.dot.width / 2
-            if let badge = g.badge {
-                let b = local(badge)
+            if let b = badgeLocal {
                 badgeLayer.frame = b
                 badgeLayer.cornerRadius = b.height / 2
                 badgeLayer.isHidden = false
             } else {
                 badgeLayer.isHidden = true
             }
+            lastIconLocal = iconLocal
+            lastDotLocal = dotLocal
+            lastBadgeLocal = badgeLocal
         }
         CATransaction.commit()
+    }
+
+    /// Updates only dimming strength without recomputing geometry or sampling the wallpaper.
+    func applyOpacity(iconAlpha: CGFloat, dotAlpha: CGFloat) {
+        guard let iconRGB = lastIconRGB, let dotRGB = lastDotRGB else { return }
+        let iconChanged = iconAlpha != lastIconAlpha
+        let dotChanged = dotAlpha != lastDotAlpha
+        guard iconChanged || dotChanged else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if iconChanged {
+            if lastHasBadge {
+                veilLayer.opacity = Float(iconAlpha)
+            } else {
+                iconLayer.backgroundColor = Self.cgColor(iconRGB, alpha: iconAlpha)
+            }
+            lastIconAlpha = iconAlpha
+        }
+        if dotChanged {
+            dotLayer.backgroundColor = Self.cgColor(dotRGB, alpha: dotAlpha)
+            lastDotAlpha = dotAlpha
+        }
+        CATransaction.commit()
+    }
+
+    private static func cgColor(_ rgb: RGB, alpha: CGFloat) -> CGColor? {
+        CGColor(colorSpace: srgb, components: [rgb.r, rgb.g, rgb.b, alpha])
     }
 }
 
@@ -375,56 +630,106 @@ final class Dimmer: NSObject {
     private(set) var hiddenCount = 0
     private(set) var dimmedCount = 0
 
+    private static let maxPooledWindows = 8
     private var windows: [String: VeilWindow] = [:]
+    private var windowPool: [VeilWindow] = []
     private var tiles: [DockTile] = []
+    private var dockApp: NSRunningApplication?
     private var dockList: AXUIElement?
-    private var hoverZone: CGRect = .null
+    private var hoverZoneAppKit: CGRect = .null
+    private var primaryHeight: CGFloat = 0
+    private var screenCount = 0
     private var idleTimer: Timer?
     private var displayLink: CADisplayLink?
     private var mouseMonitor: Any?
-    private var lastFullRefresh = Date.distantPast
-    private var lastMovement = Date.distantPast
-    private var followUntil = Date.distantPast
+    private var pendingRefreshes: [DispatchWorkItem] = []
+    private var lastFullRefresh: TimeInterval = -.infinity
+    private var lastMovement: TimeInterval = -.infinity
+    private var followUntil: TimeInterval = -.infinity
+    private var lastHiddenPIDs: Set<pid_t> = []
     private var dockObserver: AXObserver?
     private var observedDockPID: pid_t = 0
     private var pointerWasInZone = false
     private var edge = DockEdge.bottom
     private var autohide = false
+    private var magnification = false
     private var lightMode = false
+    private var wallpaperNeedsReload = true
     private let wallpaper = Wallpaper()
     private var bundleIDCache: [String: String] = [:]
 
     var enabled: Bool { defaults.object(forKey: Pref.enabled) as? Bool ?? true }
     var strength: Double { defaults.object(forKey: Pref.strength) as? Double ?? defaultStrength }
 
+    private func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
     func start() {
+        DockAX.configureTimeout()
+        updateScreenMetrics()
+
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
-                     NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
-                     NSWorkspace.didWakeNotification] {
-            workspace.addObserver(self, selector: #selector(changed), name: name, object: nil)
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification] {
+            workspace.addObserver(self, selector: #selector(hiddenStateChanged), name: name, object: nil)
         }
+        workspace.addObserver(self, selector: #selector(applicationActivated),
+                              name: NSWorkspace.didActivateApplicationNotification, object: nil)
         // Launching and quitting add and remove Dock tiles, and the Dock slides the others over.
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspace.addObserver(self, selector: #selector(tilesChanged), name: name, object: nil)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(changed),
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification] {
+            workspace.addObserver(self, selector: #selector(environmentChanged), name: name, object: nil)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(environmentChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(changed),
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(environmentChanged),
                                                             name: .init("AppleInterfaceThemeChangedNotification"), object: nil)
-        refresh()
+        refresh(reloadWallpaper: true)
     }
 
-    @objc private func changed() {
-        // The Dock rearranges its tiles a moment after these notifications arrive.
-        refresh()
-        for delay in [0.15, 0.6] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refresh() }
+    private func cancelPendingRefreshes() {
+        for item in pendingRefreshes { item.cancel() }
+        pendingRefreshes.removeAll(keepingCapacity: true)
+    }
+
+    private func scheduleDelayedRefreshes(_ delays: [TimeInterval]) {
+        cancelPendingRefreshes()
+        for delay in delays {
+            let item = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.refresh(reloadWallpaper: false) }
+            }
+            pendingRefreshes.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
+    @objc private func hiddenStateChanged() {
+        cancelPendingRefreshes()
+        refresh(reloadWallpaper: false)
+    }
+
+    /// App switches fire constantly; only refresh if accessibility trust is still pending or hidden apps changed.
+    @objc private func applicationActivated() {
+        var currentPIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications where app.isHidden && !app.isTerminated && app.activationPolicy == .regular {
+            currentPIDs.insert(app.processIdentifier)
+        }
+        guard !trusted || currentPIDs != lastHiddenPIDs else { return }
+        cancelPendingRefreshes()
+        refresh(reloadWallpaper: false)
+    }
+
+    @objc private func environmentChanged() {
+        updateScreenMetrics()
+        wallpaperNeedsReload = true
+        refresh(reloadWallpaper: true)
+        scheduleDelayedRefreshes([0.15, 0.6])
+    }
+
     @objc private func tilesChanged() {
-        changed()
+        refresh(reloadWallpaper: false)
+        // The Dock rearranges its tiles a moment after launch/quit notifications arrive.
+        scheduleDelayedRefreshes([0.15, 0.6])
         followDockAnimation()
     }
 
@@ -432,16 +737,15 @@ final class Dimmer: NSObject {
     /// in-between positions, so follow them frame by frame until they settle.
     fileprivate func followDockAnimation() {
         guard !tiles.isEmpty else { return }
-        followUntil = Date().addingTimeInterval(1)
+        followUntil = now() + 1
         startDisplayLink()
     }
 
     /// The Dock posts created and destroyed events for its tiles: apps launching and quitting, and also windows
     /// minimized into the Dock, which no workspace notification covers. "Created" arrives about 0.1 s before the
     /// launch notification.
-    private func observeDock() {
-        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
-              dock.processIdentifier != observedDockPID else { return }
+    private func observeDock(_ dock: NSRunningApplication) {
+        guard dock.processIdentifier != observedDockPID else { return }
         if let old = dockObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .commonModes)
         }
@@ -463,85 +767,169 @@ final class Dimmer: NSObject {
         observedDockPID = dock.processIdentifier
     }
 
-    /// Redraws with the current strength, without re-reading the Dock.
-    func restyle() { draw() }
+    /// Redraws with the current strength, without re-reading the Dock or recomputing geometry.
+    func restyle() {
+        let alpha = CGFloat(strength)
+        let dotAlpha = min(alpha + 0.15, 1)
+        for window in windows.values {
+            window.applyOpacity(iconAlpha: alpha, dotAlpha: dotAlpha)
+        }
+    }
 
-    /// Re-reads the whole Dock and rebuilds the veils.
-    func refresh() {
+    /// Re-reads the Dock and updates the veils.
+    func refresh(reloadWallpaper: Bool = false) {
         trusted = AXIsProcessTrusted()
         let hidden = NSWorkspace.shared.runningApplications.filter {
             $0.isHidden && !$0.isTerminated && $0.activationPolicy == .regular
         }
+        lastHiddenPIDs = Set(hidden.map(\.processIdentifier))
         hiddenCount = hidden.count
-        lastFullRefresh = Date()
+        lastFullRefresh = now()
         defer { onUpdate?() }
 
         let wanted = trusted && enabled && !hidden.isEmpty
-        guard wanted, let list = DockAX.list() else {
-            tiles = []
-            dockList = nil
-            dimmedCount = 0
-            draw()
-            setTracking(false)
-            // Nothing to do while no app is hidden: notifications wake us. Without access, check for it each second.
-            scheduleIdle(after: !trusted ? 1 : (wanted ? 0.5 : nil))
+        guard wanted else {
+            clearDimming(scheduleAfter: !trusted ? 1 : nil)
+            if !enabled { windowPool.removeAll() }
             return
         }
 
-        observeDock()
+        if dockApp == nil || dockApp?.isTerminated == true {
+            dockApp = DockAX.dockApplication()
+            dockList = nil
+        }
+        guard let dock = dockApp else {
+            clearDimming(scheduleAfter: 0.5)
+            return
+        }
+        if dockList == nil {
+            dockList = DockAX.list(for: dock.processIdentifier)
+        }
+        guard var list = dockList else {
+            clearDimming(scheduleAfter: 0.5)
+            return
+        }
+
+        observeDock(dock)
         DockPrefs.sync()
         edge = .current
         autohide = DockPrefs.bool("autohide")
+        magnification = DockPrefs.bool("magnification")
         lightMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .darkAqua
-        wallpaper.reload(dark: !lightMode)
+        updateScreenMetrics()
+
+        if reloadWallpaper || wallpaperNeedsReload {
+            wallpaperNeedsReload = false
+            wallpaper.reload(dark: !lightMode) { [weak self] in
+                self?.recolor()
+            }
+        }
 
         let hiddenPaths = Set(hidden.compactMap { $0.bundleURL.map(DockAX.normalize) })
         let hiddenIDs = Set(hidden.compactMap(\.bundleIdentifier))
-        dockList = list
-        tiles = DockAX.appTiles(in: list).filter {
-            hiddenPaths.contains($0.path) || bundleID(for: $0.path).map(hiddenIDs.contains) == true
+        let matches: (String) -> Bool = { [self] path in
+            hiddenPaths.contains(path) || bundleID(for: path).map(hiddenIDs.contains) == true
         }
+
+        var matched = DockAX.matchingAppTiles(in: list, matching: matches)
+        if matched == nil {
+            // The cached Dock list went stale (for example, Dock restarted); re-acquire once.
+            dockApp = DockAX.dockApplication()
+            if let freshDock = dockApp, let freshList = DockAX.list(for: freshDock.processIdentifier) {
+                observeDock(freshDock)
+                list = freshList
+                dockList = freshList
+                matched = DockAX.matchingAppTiles(in: freshList, matching: matches)
+            } else {
+                dockList = nil
+            }
+        }
+        guard let matched else {
+            clearDimming(scheduleAfter: 0.5)
+            return
+        }
+
+        tiles = matched
         dimmedCount = tiles.count
         updateHoverZone()
-        draw()
-        setTracking(true)
-        if pointerInHoverZone() { startDisplayLink() }
+        drawAll()
+        let hasTiles = !tiles.isEmpty
+        setTracking(hasTiles)
+        if hasTiles && hoverZoneAppKit.contains(NSEvent.mouseLocation) && canMoveOnHover() {
+            startDisplayLink()
+        }
         scheduleIdle(after: 0.5)
     }
 
-    private func draw() {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    private func clearDimming(scheduleAfter interval: TimeInterval?) {
+        tiles = []
+        dockList = nil
+        dimmedCount = 0
+        drawAll()
+        setTracking(false)
+        scheduleIdle(after: interval)
+    }
+
+    private func fallbackBaseRGB() -> RGB {
+        // If the wallpaper can't be read (some moving wallpapers), fall back to a typical glass gray.
+        lightMode ? RGB(r: 0.5, g: 0.5, b: 0.5) : RGB(r: 0.13, g: 0.13, b: 0.13)
+    }
+
+    private func drawTile(_ tile: DockTile, alpha: CGFloat, dotAlpha: CGFloat, base: RGB) {
+        let window: VeilWindow
+        if let existing = windows[tile.path] {
+            window = existing
+        } else {
+            window = windowPool.popLast() ?? VeilWindow()
+            windows[tile.path] = window
+        }
+        let g = VeilGeometry(tile: tile.frame, edge: edge, badge: tile.badge)
+        let iconRGB = wallpaper.glassColor(under: g.icon) ?? base
+        // The dot sits on glass a few points from the icon, so sample a little around it.
+        let dotRGB = wallpaper.glassColor(under: g.dot.insetBy(dx: -4, dy: -4)) ?? base
+        window.apply(g, primaryHeight: primaryHeight, iconRGB: iconRGB, iconAlpha: alpha, dotRGB: dotRGB, dotAlpha: dotAlpha)
+        if !window.isVisible { window.orderFrontRegardless() }
+    }
+
+    private func drawAll() {
         let alpha = CGFloat(strength)
         let dotAlpha = min(alpha + 0.15, 1)
-        // If the wallpaper can't be read (some moving wallpapers), fall back to a typical glass gray.
-        let base = lightMode ? NSColor(white: 0.5, alpha: 1) : NSColor(white: 0.13, alpha: 1)
-        var shown = Set<String>()
+        let base = fallbackBaseRGB()
+        var shown = Set<String>(minimumCapacity: tiles.count)
         for tile in tiles {
-            let window = windows[tile.path] ?? VeilWindow()
-            windows[tile.path] = window
-            let g = VeilGeometry(tile: tile.frame, edge: edge, badge: tile.badge)
-            let iconColor = wallpaper.glassColor(under: g.icon) ?? base
-            // The dot sits on glass a few points from the icon, so sample a little around it.
-            let dotColor = wallpaper.glassColor(under: g.dot.insetBy(dx: -4, dy: -4)) ?? base
-            window.apply(g, primaryHeight: primaryHeight, iconColor: iconColor.withAlphaComponent(alpha),
-                         dotColor: dotColor.withAlphaComponent(dotAlpha))
-            if !window.isVisible { window.orderFrontRegardless() }
+            drawTile(tile, alpha: alpha, dotAlpha: dotAlpha, base: base)
             shown.insert(tile.path)
         }
         for (path, window) in windows where !shown.contains(path) {
             window.orderOut(nil)
             windows[path] = nil
+            if windowPool.count < Self.maxPooledWindows { windowPool.append(window) }
+        }
+    }
+
+    private func recolor() {
+        guard !tiles.isEmpty else { return }
+        let alpha = CGFloat(strength)
+        let dotAlpha = min(alpha + 0.15, 1)
+        let base = fallbackBaseRGB()
+        for tile in tiles {
+            drawTile(tile, alpha: alpha, dotAlpha: dotAlpha, base: base)
         }
     }
 
     // MARK: Following magnification, resizing, and auto-hide
 
+    private func updateScreenMetrics() {
+        let screens = NSScreen.screens
+        primaryHeight = screens.first?.frame.height ?? 0
+        screenCount = screens.count
+    }
+
     /// Where the pointer makes the Dock move: the Dock itself, extended by the magnified icon size. With auto-hide on,
     /// the whole screen edge counts, since the Dock slides in from there.
     private func updateHoverZone() {
-        guard let list = dockList, let frame = DockAX.frame(of: list) else { hoverZone = .null; return }
-        let magnified = DockPrefs.bool("magnification")
-        let reach = magnified ? max(CGFloat(DockPrefs.double("largesize")), 64) : 16
+        guard let list = dockList, let frame = DockAX.frame(of: list) else { hoverZoneAppKit = .null; return }
+        let reach = magnification ? max(CGFloat(DockPrefs.double("largesize")), 64) : 16
         var zone: CGRect
         switch edge {
         case .bottom: zone = CGRect(x: frame.minX - reach, y: frame.minY - reach,
@@ -561,27 +949,24 @@ final class Dimmer: NSObject {
                 }
             }
         }
-        hoverZone = zone
+        hoverZoneAppKit = CGRect(x: zone.minX, y: primaryHeight - zone.maxY, width: zone.width, height: zone.height)
     }
 
     private func screensTopLeft() -> [CGRect] {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        return NSScreen.screens.map {
+        NSScreen.screens.map {
             CGRect(x: $0.frame.minX, y: primaryHeight - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
         }
     }
 
-    private func pointerInHoverZone() -> Bool {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let mouse = NSEvent.mouseLocation
-        return hoverZone.contains(CGPoint(x: mouse.x, y: primaryHeight - mouse.y))
+    private func canMoveOnHover() -> Bool {
+        magnification || autohide || screenCount > 1
     }
 
-    /// Watches the pointer only while some app is hidden.
+    /// Watches the pointer only while some app is hidden and visible in the Dock.
     private func setTracking(_ on: Bool) {
         if on, mouseMonitor == nil {
-            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-                MainActor.assumeIsolated { self?.pointerMoved() }
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                MainActor.assumeIsolated { self?.pointerMoved(event) }
             }
         } else if !on {
             if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
@@ -591,15 +976,26 @@ final class Dimmer: NSObject {
         }
     }
 
-    private func pointerMoved() {
-        let inZone = pointerInHoverZone()
-        // Leaving the zone matters too: the Dock shrinks back, or slides away with auto-hide.
-        if inZone || pointerWasInZone { startDisplayLink() }
+    private func pointerMoved(_ event: NSEvent) {
+        let inZone = hoverZoneAppKit.contains(NSEvent.mouseLocation)
+        if inZone && !pointerWasInZone {
+            // Re-check Dock prefs once on zone entry so a fresh magnification/auto-hide toggle takes effect immediately.
+            DockPrefs.sync()
+            magnification = DockPrefs.bool("magnification")
+            autohide = DockPrefs.bool("autohide")
+        }
+        // Only wake the display link when hovering can actually move tiles (magnification, auto-hide, multi-display
+        // Dock switching, or dragging the Dock divider/icons). Leaving the zone still settles active animations.
+        let hoverCanMove = canMoveOnHover()
+        if (inZone && (hoverCanMove || event.type == .leftMouseDragged)) ||
+           (pointerWasInZone && !inZone && (hoverCanMove || displayLink != nil)) {
+            startDisplayLink()
+        }
         pointerWasInZone = inZone
     }
 
     private func startDisplayLink() {
-        lastMovement = Date()
+        lastMovement = now()
         guard displayLink == nil, let screen = NSScreen.screens.first else { return }
         let link = screen.displayLink(target: self, selector: #selector(displayFrame))
         link.add(to: .main, forMode: .common)
@@ -613,6 +1009,9 @@ final class Dimmer: NSObject {
 
     @objc private func displayFrame() {
         guard !tiles.isEmpty else { stopDisplayLink(); return }
+        let alpha = CGFloat(strength)
+        let dotAlpha = min(alpha + 0.15, 1)
+        let base = fallbackBaseRGB()
         var moved = false
         for i in tiles.indices {
             guard let frame = DockAX.frame(of: tiles[i].element) else {
@@ -621,17 +1020,16 @@ final class Dimmer: NSObject {
             }
             if frame != tiles[i].frame {
                 tiles[i].frame = frame
+                drawTile(tiles[i], alpha: alpha, dotAlpha: dotAlpha, base: base)
                 moved = true
             }
         }
-        if moved {
-            draw()
-            lastMovement = Date()
-        }
+        let currentTime = now()
+        if moved { lastMovement = currentTime }
         // Tiles move in response to the pointer or to tiles coming and going, so stop once they settle. Auto-hide
         // waits before sliding away, so keep watching longer.
-        let settled = Date().timeIntervalSince(lastMovement) > (autohide ? 1.5 : 0.35)
-        if settled && Date() > followUntil { stopDisplayLink() }
+        let settled = currentTime - lastMovement > (autohide ? 1.5 : 0.35)
+        if settled && currentTime > followUntil { stopDisplayLink() }
     }
 
     // MARK: Idle checks
@@ -640,32 +1038,35 @@ final class Dimmer: NSObject {
         idleTimer?.invalidate()
         idleTimer = nil
         guard let interval else { return }
-        idleTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.idleTick() }
         }
+        timer.tolerance = interval * 0.25
+        idleTimer = timer
     }
 
     /// Badges, icon size, and Dock position change without notifications, so check the dimmed tiles twice a second,
     /// and re-read the whole Dock every few seconds.
     private func idleTick() {
-        if !trusted || dockList == nil || Date().timeIntervalSince(lastFullRefresh) > 5 {
-            refresh()
+        if !trusted || dockList == nil || now() - lastFullRefresh > 5 {
+            refresh(reloadWallpaper: true)
             return
         }
-        var changed = false
+        let alpha = CGFloat(strength)
+        let dotAlpha = min(alpha + 0.15, 1)
+        let base = fallbackBaseRGB()
+        var anyFrameChanged = false
         for i in tiles.indices {
-            guard let frame = DockAX.frame(of: tiles[i].element) else { refresh(); return }
-            let badge = DockAX.badge(of: tiles[i].element)
-            if frame != tiles[i].frame || badge != tiles[i].badge {
-                tiles[i].frame = frame
-                tiles[i].badge = badge
-                changed = true
+            guard let state = DockAX.frameAndBadge(of: tiles[i].element) else { refresh(); return }
+            let frameChanged = state.frame != tiles[i].frame
+            if frameChanged || state.badge != tiles[i].badge {
+                tiles[i].frame = state.frame
+                tiles[i].badge = state.badge
+                drawTile(tiles[i], alpha: alpha, dotAlpha: dotAlpha, base: base)
+                if frameChanged { anyFrameChanged = true }
             }
         }
-        if changed {
-            updateHoverZone()
-            draw()
-        }
+        if anyFrameChanged { updateHoverZone() }
         scheduleIdle(after: 0.5)
     }
 
