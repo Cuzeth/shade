@@ -31,7 +31,7 @@ Based on [DimHidden](https://github.com/Jalohann/DimHidden) (MIT). Parts of its 
 in [NOTICE](NOTICE).
 
 Geometry was measured on macOS 27.2 and 27.3 with 32 to 70pt icons and the Dock at the bottom. If a future macOS moves things,
-the numbers are in the `Calibration` enum in `Sources/main.swift`.
+the numbers are in the `Calibration` enum in `Sources/VeilGeometry.swift`.
 
 ## Build
 

@@ -7,8 +7,9 @@ APP=build/Shade.app
 rm -rf build
 mkdir -p "$APP/Contents/MacOS"
 cp Info.plist "$APP/Contents/Info.plist"
+# -wmo optimizes across all the source files together, as if they were one.
 for arch in arm64 x86_64; do
-  xcrun swiftc -O -swift-version 5 -target "$arch-apple-macos14" Sources/main.swift -o "build/Shade-$arch"
+  xcrun swiftc -O -wmo -swift-version 5 -target "$arch-apple-macos14" Sources/*.swift -o "build/Shade-$arch"
 done
 lipo -create build/Shade-arm64 build/Shade-x86_64 -output "$APP/Contents/MacOS/Shade"
 rm build/Shade-arm64 build/Shade-x86_64
