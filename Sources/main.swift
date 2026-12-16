@@ -44,6 +44,7 @@ struct DockTile {
     let path: String
     var frame: CGRect  // Accessibility coordinates: origin at the top-left of the primary screen
     var badge: String?
+    var leading = false  // the veil was last drawn ahead of `frame`, following a movement
 }
 
 @MainActor
@@ -654,6 +655,7 @@ final class Dimmer: NSObject {
     private var pendingRefreshes: [DispatchWorkItem] = []
     private var lastFullRefresh: TimeInterval = -.infinity
     private var lastMovement: TimeInterval = -.infinity
+    private var lastDisplayFrame: TimeInterval = -.infinity
     private var followUntil: TimeInterval = -.infinity
     private var lastHiddenPIDs: Set<pid_t> = []
     private var dockObserver: AXObserver?
@@ -997,7 +999,7 @@ final class Dimmer: NSObject {
     /// Watches the pointer only while some app is hidden and visible in the Dock.
     private func setTracking(_ on: Bool) {
         if on, mouseMonitor == nil {
-            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .flagsChanged]) { [weak self] event in
                 MainActor.assumeIsolated { self?.pointerMoved(event) }
             }
         } else if !on {
@@ -1017,9 +1019,10 @@ final class Dimmer: NSObject {
             autohide = DockPrefs.bool("autohide")
         }
         // Only wake the display link when hovering can actually move tiles (magnification, auto-hide, multi-display
-        // Dock switching, or dragging the Dock divider/icons). Leaving the zone still settles active animations.
+        // Dock switching, dragging the Dock divider/icons, or pressing or releasing the Control-Shift magnification
+        // shortcut). Leaving the zone still settles active animations.
         let hoverCanMove = canMoveOnHover()
-        if (inZone && (hoverCanMove || event.type == .leftMouseDragged)) ||
+        if (inZone && (hoverCanMove || event.type == .leftMouseDragged || event.type == .flagsChanged)) ||
            (pointerWasInZone && !inZone && (hoverCanMove || displayLink != nil)) {
             startDisplayLink()
         }
@@ -1039,8 +1042,21 @@ final class Dimmer: NSObject {
         displayLink = nil
     }
 
-    @objc private func displayFrame() {
+    /// The Dock's answer is where it drew a tile one refresh ago, so a veil drawn there trails a moving icon. This
+    /// carries the tile's last movement one refresh further. Jumps aren't movement, so they're left alone.
+    private static func aimAhead(from last: CGRect, to frame: CGRect, by lead: CGFloat) -> CGRect {
+        let dx = frame.minX - last.minX, dy = frame.minY - last.minY
+        let dw = frame.width - last.width, dh = frame.height - last.height
+        guard max(abs(dx), abs(dy), abs(dw), abs(dh)) <= 24 else { return frame }
+        return CGRect(x: frame.minX + dx * lead, y: frame.minY + dy * lead,
+                      width: frame.width + dw * lead, height: frame.height + dh * lead)
+    }
+
+    @objc private func displayFrame(_ link: CADisplayLink) {
         guard !tiles.isEmpty else { stopDisplayLink(); return }
+        // One refresh, as a share of the time since the last reading: 1 unless a refresh was missed or the link just started.
+        let lead = min((link.targetTimestamp - link.timestamp) / max(link.timestamp - lastDisplayFrame, 0.001), 1)
+        lastDisplayFrame = link.timestamp
         let alpha = CGFloat(strength)
         let dotAlpha = min(alpha + 0.15, 1)
         let base = fallbackBaseRGB()
@@ -1050,11 +1066,15 @@ final class Dimmer: NSObject {
                 refresh()  // the tile went away: Dock restarted or the app quit
                 return
             }
-            if frame != tiles[i].frame {
-                tiles[i].frame = frame
-                drawTile(tiles[i], alpha: alpha, dotAlpha: dotAlpha, base: base)
-                moved = true
-            }
+            let changed = frame != tiles[i].frame
+            // A tile that just stopped needs one more drawing, to bring its veil back from where it was aimed.
+            guard changed || tiles[i].leading else { continue }
+            var aimed = tiles[i]
+            aimed.frame = Self.aimAhead(from: tiles[i].frame, to: frame, by: lead)
+            drawTile(aimed, alpha: alpha, dotAlpha: dotAlpha, base: base)
+            tiles[i].frame = frame
+            tiles[i].leading = changed
+            if changed { moved = true }
         }
         let currentTime = now()
         if moved { lastMovement = currentTime }
