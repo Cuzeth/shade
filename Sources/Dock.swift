@@ -24,9 +24,13 @@ enum DockEdge: String {
 struct DockTile {
     let element: AXUIElement
     let path: String
+    let copy: Int  // 0 for the first tile with this path, 1 for the next: each running copy of an app has its own tile
     var frame: CGRect  // Accessibility coordinates: origin at the top-left of the primary screen
     var badge: String?
     var leading = false  // the veil was last drawn ahead of `frame`, following a movement
+
+    /// Tells this tile's veil apart from the veil of another copy of the same app.
+    var key: String { copy == 0 ? path : "\(path)#\(copy)" }
 }
 
 @MainActor
@@ -37,7 +41,9 @@ enum DockAX {
     private static let posSizeBadgeAttrs = [
         kAXPositionAttribute as CFString, kAXSizeAttribute as CFString, "AXStatusLabel" as CFString
     ] as CFArray
-    private static let subroleURLAttrs = [kAXSubroleAttribute as CFString, kAXURLAttribute as CFString] as CFArray
+    private static let identityAttrs = [
+        kAXSubroleAttribute as CFString, kAXURLAttribute as CFString, "AXIsApplicationRunning" as CFString
+    ] as CFArray
     private static var normalizedPathCache: [URL: String] = [:]
 
     /// The Dock didn't answer within the messaging timeout.
@@ -60,19 +66,32 @@ enum DockAX {
     }
 
     /// Reads only the attributes needed to identify each Dock tile, then fetches position, size, and badge in a
-    /// single batched IPC call only for tiles matching `predicate`. Returns nil if `list` is no longer valid, and
-    /// throws `Busy` at the first timeout instead of waiting one out for every tile.
-    static func matchingAppTiles(in list: AXUIElement, matching predicate: (String) -> Bool) throws -> [DockTile]? {
+    /// single batched IPC call only for tiles matching `predicate`. The predicate gets a tile's path, which copy of
+    /// the app it is (0 for the first tile with that path), and how many tiles share the path. Returns nil if `list`
+    /// is no longer valid, and throws `Busy` at the first timeout instead of waiting one out for every tile.
+    static func matchingAppTiles(
+        in list: AXUIElement, matching predicate: (_ path: String, _ copy: Int, _ tileCount: Int) -> Bool
+    ) throws -> [DockTile]? {
         guard let items: [AXUIElement] = try value(list, childrenAttr) else { return nil }
-        var tiles: [DockTile] = []
+        var running: [(item: AXUIElement, path: String, copy: Int)] = []
+        var tileCounts: [String: Int] = [:]
         for item in items {
-            guard let idValues = try multipleValues(item, subroleURLAttrs), CFArrayGetCount(idValues) == 2,
+            // A pinned app that isn't running has a tile too, but it can't be hidden. A tile that doesn't say
+            // whether its app is running counts as running.
+            guard let idValues = try multipleValues(item, identityAttrs), CFArrayGetCount(idValues) == 3,
                   (elementAt(idValues, 0) as? String) == "AXApplicationDockItem",
-                  let url = elementAt(idValues, 1) as? URL
+                  let url = elementAt(idValues, 1) as? URL,
+                  (elementAt(idValues, 2) as? Bool) != false
             else { continue }
             let path = normalize(url)
-            guard predicate(path), let state = try frameAndBadge(of: item) else { continue }
-            tiles.append(DockTile(element: item, path: path, frame: state.frame, badge: state.badge))
+            let copy = tileCounts[path, default: 0]
+            tileCounts[path] = copy + 1
+            running.append((item, path, copy))
+        }
+        var tiles: [DockTile] = []
+        for (item, path, copy) in running {
+            guard predicate(path, copy, tileCounts[path] ?? 1), let state = try frameAndBadge(of: item) else { continue }
+            tiles.append(DockTile(element: item, path: path, copy: copy, frame: state.frame, badge: state.badge))
         }
         return tiles
     }

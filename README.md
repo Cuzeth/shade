@@ -14,9 +14,13 @@ dot.
 
 - Resizing and magnification: it re-reads icon frames twice a second, and every display frame while the pointer is
   over the Dock, so veils follow the Dock while it resizes or magnifies.
-- Apps launching and quitting: the Dock slides the other icons over for about 0.7 s. Shade listens for the Dock's
-  own "tile added/removed" events (which also cover windows minimized into the Dock) and for launches and quits,
-  and follows the icons frame by frame until they settle.
+- Apps launching, quitting, hiding, and unhiding: the Dock slides the other icons over for about 0.7 s (hiding an
+  app also takes its minimized windows out of the Dock). Shade listens for the Dock's own "tile added/removed"
+  events (which also cover windows minimized into the Dock) and for launches, quits, hides, and unhides, and follows
+  the icons frame by frame until they settle. If the twice-a-second check finds an icon has moved without any of
+  those, it follows from there.
+- Two copies of one app: each copy has its own Dock icon and gets its own veil. The Dock doesn't say which icon
+  belongs to which copy, so Shade pairs them in launch order.
 - Auto-hide: veils follow the icons' reported positions while the Dock slides in and out, and the pointer watch
   covers the whole screen edge so it notices the Dock appearing. The Dock does report off-screen positions when it
   hides (checked with the screen locked), but a real auto-hiding Dock hasn't been tested yet.
@@ -25,7 +29,9 @@ dot.
   light and dark versions are handled. Windows dragged behind the Dock aren't accounted for. Some wallpapers can't be
   read, such as pictures set from Photos, which macOS keeps private to Photos. For those, the settings window lets you
   say whether your Dock looks light or dark.
-- Idle cost: when no app is hidden it does nothing until an app hides. No network access, no logs.
+- Idle cost: when no app is hidden it does nothing until an app hides. While one is, it watches plain pointer
+  movement only if that can move the Dock (magnification, auto-hide, a second display, or the Control-Shift
+  shortcut). No network access, no logs.
 
 Based on [DimHidden](https://github.com/Jalohann/DimHidden) (MIT). Parts of its code are adapted here; its license is
 in [NOTICE](NOTICE).

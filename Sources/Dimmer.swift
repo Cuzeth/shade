@@ -21,7 +21,11 @@ final class Dimmer: NSObject {
     private var screenCount = 0
     private var idleTimer: Timer?
     private var displayLink: CADisplayLink?
-    private var mouseMonitor: Any?
+    private var mouseMonitor: Any?  // drags and modifier keys
+    private var hoverMonitor: Any?  // plain pointer movement
+    private var pointerPoll: Timer?
+    private var polledLocation = CGPoint.zero
+    private var polledShortcut = false
     private var pendingRefreshes: [DispatchWorkItem] = []
     private var lastFullRefresh: TimeInterval = -.infinity
     private var lastMovement: TimeInterval = -.infinity
@@ -65,6 +69,12 @@ final class Dimmer: NSObject {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(environmentChanged),
                                                             name: .init("AppleInterfaceThemeChangedNotification"), object: nil)
+        // Changing the Dock's size, position, magnification, or auto-hide in System Settings moves its tiles.
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(tilesChanged),
+                                                            name: .init("com.apple.dock.prefchanged"), object: nil)
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(activeChanged), name: name, object: nil)
+        }
         // Load the wallpaper even if nothing is hidden yet, so the first veil has its color ready.
         updateLightMode()
         loadWallpaper()
@@ -87,8 +97,15 @@ final class Dimmer: NSObject {
         }
     }
 
+    /// Hiding an app takes its minimized windows out of the Dock, and unhiding puts them back, so the other tiles
+    /// can slide just as they do after a launch or a quit.
     @objc private func hiddenStateChanged() {
         refresh(reloadWallpaper: false)
+        followDockAnimation()
+    }
+
+    @objc private func activeChanged() {
+        updatePointerPoll()
     }
 
     /// App switches fire constantly; only refresh if accessibility trust is still pending or hidden apps changed.
@@ -161,9 +178,8 @@ final class Dimmer: NSObject {
     /// Re-reads the Dock and updates the veils.
     func refresh(reloadWallpaper: Bool = false) {
         trusted = AXIsProcessTrusted()
-        let hidden = NSWorkspace.shared.runningApplications.filter {
-            $0.isHidden && !$0.isTerminated && $0.activationPolicy == .regular
-        }
+        let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }
+        let hidden = apps.filter(\.isHidden)
         lastHiddenPIDs = Set(hidden.map(\.processIdentifier))
         hiddenCount = hidden.count
         lastFullRefresh = now()
@@ -205,10 +221,27 @@ final class Dimmer: NSObject {
             loadWallpaper()
         }
 
-        let hiddenPaths = Set(hidden.compactMap { $0.bundleURL.map(DockAX.normalize) })
+        var copiesByPath: [String: [NSRunningApplication]] = [:]
+        for app in apps {
+            guard let url = app.bundleURL else { continue }
+            copiesByPath[DockAX.normalize(url), default: []].append(app)
+        }
         let hiddenIDs = Set(hidden.compactMap(\.bundleIdentifier))
-        let matches: (String) -> Bool = { [self] path in
-            hiddenPaths.contains(path) || bundleID(for: path).map(hiddenIDs.contains) == true
+        let anyCopyHidden: (String) -> Bool = { [self] path in
+            // If no running app has the tile's path (the Dock and the app can disagree about it), go by bundle ID.
+            guard let copies = copiesByPath[path] else { return bundleID(for: path).map(hiddenIDs.contains) == true }
+            return copies.contains(where: \.isHidden)
+        }
+        let matches: (String, Int, Int) -> Bool = { path, copy, tileCount in
+            guard tileCount > 1, let copies = copiesByPath[path] else { return anyCopyHidden(path) }
+            // Several copies of one app are running, each with a tile of its own. The Dock doesn't say which tile is
+            // whose, so pair them in launch order: that's the order the Dock adds tiles in when each copy gets a new
+            // one. If the counts differ, no pairing can be right, so dim the tiles only when every copy is hidden.
+            guard copies.count == tileCount else { return copies.allSatisfy(\.isHidden) }
+            let inLaunchOrder = copies.sorted {
+                ($0.launchDate ?? .distantFuture, $0.processIdentifier) < ($1.launchDate ?? .distantFuture, $1.processIdentifier)
+            }
+            return inLaunchOrder[copy].isHidden
         }
 
         var matched: [DockTile]?
@@ -216,7 +249,7 @@ final class Dimmer: NSObject {
             matched = try DockAX.matchingAppTiles(in: list, matching: matches)
         } catch {
             // The Dock is busy: keep the veils of apps that are still hidden, and re-read the Dock on the next tick.
-            tiles.removeAll { !matches($0.path) }
+            tiles.removeAll { !anyCopyHidden($0.path) }
             dimmedCount = tiles.count
             drawAll()
             stopDisplayLink()
@@ -293,11 +326,12 @@ final class Dimmer: NSObject {
 
     private func drawTile(_ tile: DockTile, alpha: CGFloat, dotAlpha: CGFloat, base: RGB) {
         let window: VeilWindow
-        if let existing = windows[tile.path] {
+        let key = tile.key
+        if let existing = windows[key] {
             window = existing
         } else {
             window = windowPool.popLast() ?? VeilWindow()
-            windows[tile.path] = window
+            windows[key] = window
         }
         let g = VeilGeometry(tile: tile.frame, edge: edge, badge: tile.badge)
         let iconRGB = wallpaper.glassColor(under: g.icon) ?? base
@@ -314,11 +348,11 @@ final class Dimmer: NSObject {
         var shown = Set<String>(minimumCapacity: tiles.count)
         for tile in tiles {
             drawTile(tile, alpha: alpha, dotAlpha: dotAlpha, base: base)
-            shown.insert(tile.path)
+            shown.insert(tile.key)
         }
-        for (path, window) in windows where !shown.contains(path) {
+        for (key, window) in windows where !shown.contains(key) {
             window.orderOut(nil)
-            windows[path] = nil
+            windows[key] = nil
             if windowPool.count < Self.maxPooledWindows { windowPool.append(window) }
         }
     }
@@ -374,16 +408,21 @@ final class Dimmer: NSObject {
         }
     }
 
-    private func canMoveOnHover() -> Bool {
-        // Holding Control-Shift magnifies the Dock temporarily, even with magnification off.
-        magnification || autohide || screenCount > 1 || NSEvent.modifierFlags.isSuperset(of: [.control, .shift])
+    /// Holding Control-Shift magnifies the Dock temporarily, even with magnification off.
+    private func magnifyShortcutHeld() -> Bool {
+        NSEvent.modifierFlags.isSuperset(of: [.control, .shift])
     }
 
-    /// Watches the pointer only while some app is hidden and visible in the Dock.
+    private func canMoveOnHover() -> Bool {
+        magnification || autohide || screenCount > 1 || magnifyShortcutHeld()
+    }
+
+    /// Watches the pointer only while some app is hidden and visible in the Dock. A drag or the Control-Shift
+    /// shortcut can move tiles at any time, so those are always watched.
     private func setTracking(_ on: Bool) {
         if on, mouseMonitor == nil {
-            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .flagsChanged]) { [weak self] event in
-                MainActor.assumeIsolated { self?.pointerMoved(event) }
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .flagsChanged]) { [weak self] event in
+                MainActor.assumeIsolated { self?.pointerMoved(event.type) }
             }
         } else if !on {
             if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
@@ -391,9 +430,58 @@ final class Dimmer: NSObject {
             pointerWasInZone = false
             stopDisplayLink()
         }
+        updateHoverTracking()
     }
 
-    private func pointerMoved(_ event: NSEvent) {
+    /// Plain pointer movement wakes Shade for every move of the mouse, so it's watched only while it can move tiles.
+    private func updateHoverTracking() {
+        let wanted = mouseMonitor != nil && canMoveOnHover()
+        if wanted, hoverMonitor == nil {
+            hoverMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                MainActor.assumeIsolated { self?.pointerMoved(event.type) }
+            }
+        } else if !wanted, let monitor = hoverMonitor {
+            NSEvent.removeMonitor(monitor)
+            hoverMonitor = nil
+        }
+        updatePointerPoll()
+    }
+
+    /// A global monitor never sees events sent to this app, and while Shade's window is in front that's where pointer
+    /// movement and modifier keys go. So check them on a timer for as long as Shade is the active app.
+    private func updatePointerPoll() {
+        let wanted = mouseMonitor != nil && NSApp.isActive
+        if wanted, pointerPoll == nil {
+            polledLocation = NSEvent.mouseLocation
+            polledShortcut = magnifyShortcutHeld()
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pollPointer() }
+            }
+            timer.tolerance = 0.01
+            pointerPoll = timer
+        } else if !wanted, let timer = pointerPoll {
+            timer.invalidate()
+            pointerPoll = nil
+        }
+    }
+
+    private func pollPointer() {
+        let location = NSEvent.mouseLocation
+        let shortcut = magnifyShortcutHeld()
+        let moved = location != polledLocation
+        let shortcutChanged = shortcut != polledShortcut
+        polledLocation = location
+        polledShortcut = shortcut
+        if shortcutChanged {
+            pointerMoved(.flagsChanged)
+        } else if moved {
+            pointerMoved(NSEvent.pressedMouseButtons & 1 == 1 ? .leftMouseDragged : .mouseMoved)
+        }
+    }
+
+    private func pointerMoved(_ type: NSEvent.EventType) {
+        // Pressing or releasing Control-Shift changes whether plain pointer movement can move tiles.
+        if type == .flagsChanged { updateHoverTracking() }
         let inZone = hoverZoneAppKit.contains(NSEvent.mouseLocation)
         if inZone && !pointerWasInZone {
             // Re-check Dock prefs once on zone entry so a fresh magnification/auto-hide toggle takes effect immediately.
@@ -405,7 +493,7 @@ final class Dimmer: NSObject {
         // Dock switching, dragging the Dock divider/icons, or pressing or releasing the Control-Shift magnification
         // shortcut). Leaving the zone still settles active animations.
         let hoverCanMove = canMoveOnHover()
-        if (inZone && (hoverCanMove || event.type == .leftMouseDragged || event.type == .flagsChanged)) ||
+        if (inZone && (hoverCanMove || type == .leftMouseDragged || type == .flagsChanged)) ||
            (pointerWasInZone && !inZone && (hoverCanMove || displayLink != nil)) {
             startDisplayLink()
         }
@@ -501,7 +589,12 @@ final class Dimmer: NSObject {
                 if frameChanged { anyFrameChanged = true }
             }
         }
-        if anyFrameChanged { updateHoverZone() }
+        if anyFrameChanged {
+            updateHoverZone()
+            // The Dock can slide its tiles without announcing it (a minimized window restored, the Dock resized).
+            // Having caught it mid-slide, follow it frame by frame until it settles.
+            startDisplayLink()
+        }
         scheduleIdle(after: 0.5)
     }
 
