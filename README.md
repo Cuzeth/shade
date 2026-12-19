@@ -67,3 +67,7 @@ clear, and tinted variants.
 3. It adds itself to Login Items the first time it runs. Turn that off in its settings window if you want.
 
 To quit, open Shade again and click Quit Shade.
+
+## License
+
+[MIT](LICENSE). The parts adapted from DimHidden are MIT too, under its own notice in [NOTICE](NOTICE).
