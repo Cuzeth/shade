@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try? SMAppService.mainApp.register()
             model.refreshLoginState()
         }
-        if !AXIsProcessTrusted() {
+        if !DockAccess.granted {
             if firstLaunch { model.promptForAccess() }
             showSettings()
         } else if firstLaunch {

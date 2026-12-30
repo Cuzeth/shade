@@ -6,7 +6,7 @@ import ApplicationServices
 @MainActor
 final class Dimmer: NSObject {
     var onUpdate: (() -> Void)?
-    private(set) var trusted = AXIsProcessTrusted()
+    private(set) var trusted = DockAccess.granted
     private(set) var hiddenCount = 0
     private(set) var dimmedCount = 0
 
@@ -177,7 +177,7 @@ final class Dimmer: NSObject {
 
     /// Re-reads the Dock and updates the veils.
     func refresh(reloadWallpaper: Bool = false) {
-        trusted = AXIsProcessTrusted()
+        trusted = DockAccess.granted
         let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }
         let hidden = apps.filter(\.isHidden)
         lastHiddenPIDs = Set(hidden.map(\.processIdentifier))

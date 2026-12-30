@@ -7,7 +7,7 @@ import SwiftUI
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var trusted = AXIsProcessTrusted()
+    @Published var trusted = DockAccess.granted
     @Published var hiddenCount = 0
     @Published var dimmedCount = 0
     @Published var wallpaperUnreadable = false
@@ -54,11 +54,7 @@ final class Model: ObservableObject {
         refreshLoginState()
     }
 
-    /// Shows the system's Accessibility alert, which also adds Shade to the list in System Settings.
-    func promptForAccess() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-    }
+    func promptForAccess() { DockAccess.request() }
 
     func requestAccess() {
         promptForAccess()
@@ -87,8 +83,11 @@ struct SettingsView: View {
                             .font(.title2)
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Allow Accessibility access").fontWeight(.semibold)
-                            Text("Shade needs it to see where your Dock icons are. Turn on Shade in Privacy & Security > Accessibility.")
+                            Text(DockAccess.perApp ? "Allow access to the Dock" : "Allow Accessibility access")
+                                .fontWeight(.semibold)
+                            Text(DockAccess.perApp
+                                ? "Shade needs it to see where your Dock icons are, and asks for the Dock only. Allow it in Privacy & Security > System & App Protection Override."
+                                : "Shade needs it to see where your Dock icons are. Turn on Shade in Privacy & Security > Accessibility.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
