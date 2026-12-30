@@ -7,7 +7,7 @@ import SwiftUI
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var trusted = DockAccess.granted
+    @Published var trusted = Access.granted
     @Published var hiddenCount = 0
     @Published var dimmedCount = 0
     @Published var wallpaperUnreadable = false
@@ -54,7 +54,7 @@ final class Model: ObservableObject {
         refreshLoginState()
     }
 
-    func promptForAccess() { DockAccess.request() }
+    func promptForAccess() { Access.request() }
 
     func requestAccess() {
         promptForAccess()
@@ -83,10 +83,10 @@ struct SettingsView: View {
                             .font(.title2)
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(DockAccess.perApp ? "Allow access to the Dock" : "Allow Accessibility access")
+                            Text(Access.isOverride ? "Allow Shade to read the Dock" : "Allow Accessibility access")
                                 .fontWeight(.semibold)
-                            Text(DockAccess.perApp
-                                ? "Shade needs it to see where your Dock icons are, and asks for the Dock only. Allow it in Privacy & Security > System & App Protection Override."
+                            Text(Access.isOverride
+                                ? "Shade needs it to see where your Dock icons are. In Privacy & Security > System & App Protection Override, turn on Shade and click Override System Protections. macOS can't limit Shade to the Dock."
                                 : "Shade needs it to see where your Dock icons are. Turn on Shade in Privacy & Security > Accessibility.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)

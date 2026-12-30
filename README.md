@@ -63,8 +63,8 @@ clear, and tinted variants.
 
 1. Move `Shade.app` somewhere permanent (for example `~/Applications`) and open it.
 2. Allow it in System Settings > Privacy & Security > Accessibility. From macOS 27.3 that list is called System & App
-   Protection Override, and Shade asks for access to the Dock only, so it's listed with one app and not as
-   controlling your entire Mac. Shade picks up the change on its own within a second; no relaunch needed.
+   Protection Override: turn on Shade there and click Override System Protections. Shade only reads the Dock, but
+   macOS doesn't accept the Dock under Choose Apps, so the narrower choice doesn't work. Shade picks up the change on its own within a second; no relaunch needed.
 3. It adds itself to Login Items the first time it runs. Turn that off in its settings window if you want.
 
 To quit, open Shade again and click Quit Shade.

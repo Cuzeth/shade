@@ -21,27 +21,28 @@ enum DockEdge: String {
 
 // MARK: - Permission
 
-/// Shade only ever talks to the Dock. From macOS 27.3 an app can ask for access to named apps, so Shade asks for the
-/// Dock alone: System Settings then lists it with one app, not as controlling the entire Mac.
-enum DockAccess {
-    static let dockBundleID = "com.apple.dock"
-
-    /// Whether macOS lets an app ask for access to single apps.
-    static var perApp: Bool {
+/// Shade only reads the Dock, but macOS 27.3 can't limit it to that. Its per-app access refuses Apple-signed apps
+/// that have no Dock icon of their own as targets, the Dock included, even after the Dock is added to Shade's list in
+/// System Settings. So Shade needs access to all apps.
+enum Access {
+    /// From macOS 27.3 the Accessibility list is called System & App Protection Override.
+    static var isOverride: Bool {
         if #available(macOS 27.3, *) { true } else { false }
     }
 
     /// Not cached: access can change at any time.
     static var granted: Bool { check(prompt: false) }
 
-    /// Shows the system's alert, which also adds Shade to the list in System Settings.
+    /// Before macOS 27.3 this shows the system's alert, which also adds Shade to the list in System Settings.
+    /// From 27.3 macOS shows that alert only for assistive apps, so there the user turns Shade on by hand.
     static func request() { _ = check(prompt: true) }
 
     private static func check(prompt: Bool) -> Bool {
         var options: [String: Any] = [:]
         if prompt { options[kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String] = true }
+        // From 27.3 the plain check is true once any single app is allowed, which never covers the Dock.
         if #available(macOS 27.3, *) {
-            options[kAXTrustedCheckOptionTargetBundleIdentifier as String] = dockBundleID
+            options[kAXTrustedCheckOptionTargetBundleIdentifier as String] = kAXTrustedCheckTargetAllApplications
         }
         return AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
@@ -84,7 +85,7 @@ enum DockAX {
     }
 
     static func dockApplication() -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == DockAccess.dockBundleID && !$0.isTerminated }
+        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.dock" && !$0.isTerminated }
     }
 
     static func list(for pid: pid_t) -> AXUIElement? {
